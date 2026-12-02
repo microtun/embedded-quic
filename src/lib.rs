@@ -1,13 +1,6 @@
 #![no_std]
 #![doc = include_str!("../README.md")]
 
-#[cfg(all(feature = "alloc", feature = "heapless"))]
-compile_error!(
-    "alloc and heapless are mutually exclusive; use --no-default-features --features alloc (add curve25519 to retain X25519)"
-);
-#[cfg(not(any(feature = "alloc", feature = "heapless")))]
-compile_error!("enable either the heapless or alloc feature");
-
 #[cfg(feature = "alloc")]
 extern crate alloc;
 

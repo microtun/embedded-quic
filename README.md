@@ -16,21 +16,25 @@ uses fixed-capacity collections; an allocator is not required.
 
 | Feature | Default | Purpose |
 | --- | --- | --- |
-| `heapless` | Yes | Fixed-capacity collections without an allocator |
 | `alloc` | No | Allocator-backed collections and `HeapStore` |
 | `curve25519` | Yes | X25519 key exchange in addition to P-256 |
 
-Enable exactly one of `heapless` and `alloc`. Do not use `--all-features`.
-Cargo unifies dependency features, so applications and libraries using this crate
-must agree on a storage backend. To select the allocator-backed configuration:
+`heapless` is an unconditional dependency, not a feature. Without `alloc`, the
+library uses fixed-capacity collections. Enabling `alloc` takes precedence at
+storage call sites that have an allocator-backed implementation; fixed-size
+buffers and explicit capacity limits are retained. Cargo unifies dependency
+features, so if any dependent enables `alloc` for this crate, the allocator-backed
+implementations are selected for all users of that build. `--all-features` is
+supported. To select the allocator-backed configuration:
 
 ```toml
 [dependencies]
-embedded-quic = { version = "0.1.0", default-features = false, features = ["alloc", "curve25519"] }
+embedded-quic = { version = "0.1.0", features = ["alloc"] }
 ```
 
-For P-256-only builds, disable default features and select just `heapless` or
-`alloc`. The `alloc` backend requires a global allocator on bare-metal targets.
+For P-256-only builds, set `default-features = false` and optionally enable
+`alloc` if allocator-backed collections are desired. The `alloc` feature requires
+a global allocator on bare-metal targets.
 Use a recent stable Rust toolchain (edition 2024); no minimum supported Rust
 version is promised for this release.
 
@@ -40,7 +44,7 @@ From the crate source directory, run:
 
 ```sh
 cargo run --example echo
-cargo run --no-default-features --features alloc,curve25519 --example echo_alloc
+cargo run --features alloc --example echo_alloc
 ```
 
 These examples exercise client and server communication over localhost UDP.
@@ -88,7 +92,7 @@ production traffic.
 | Sent-packet records (`P`) | 48 | Minimum 20. Reserving 16 for PTO leaves 32 ordinary records at the default |
 | UDP payload | 1200 bytes TX, 1472 bytes RX | TX cap is fixed. Size the RX buffer for the configured receive limit |
 
-Stream rings and bitmaps occupy `S × (2B + 3M)` bytes, **19 KiB at the defaults**, before TLS state and packet tracking. Use the target’s `size_of::<Connection>()` when budgeting static RAM. `ArrayStore` reserves all connection slots up front. With `--no-default-features --features alloc,curve25519`, `HeapStore` allocates slots on demand up to a configured maximum. Each connection retains its fixed stream buffers.
+Stream rings and bitmaps occupy `S × (2B + 3M)` bytes, **19 KiB at the defaults**, before TLS state and packet tracking. Use the target’s `size_of::<Connection>()` when budgeting static RAM. `ArrayStore` reserves all connection slots up front. With `--features alloc`, `HeapStore` allocates slots on demand up to a configured maximum. Each connection retains its fixed stream buffers.
 
 Service `poll_timeout` deadlines even when UDP is idle. The host echo example (`examples/echo.rs`) shows the receive, timeout, and transmit loop.
 

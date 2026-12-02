@@ -322,8 +322,8 @@ pub trait SlotStore<
 }
 
 /// Fixed array of `N` connection slots, reserved up front.
-/// No allocator is needed in `heapless` mode; in `alloc` mode the
-/// connections themselves use allocator-backed bounded collections.
+/// No allocator is needed without the `alloc` feature; with `alloc` enabled,
+/// the connections themselves use allocator-backed bounded collections.
 pub struct ArrayStore<
     'a,
     A,

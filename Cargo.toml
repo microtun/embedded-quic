@@ -20,20 +20,18 @@ include = [
     "/tests/**",
 ]
 
-# The storage backends are mutually exclusive. Build docs with the default
-# heapless + curve25519 configuration, not with all features enabled.
+# Document all optional APIs, including the allocator-backed HeapStore.
 [package.metadata.docs.rs]
-all-features = false
-no-default-features = false
+all-features = true
 
 [features]
-default = ["heapless", "curve25519"]
+default = ["curve25519"]
 curve25519 = ["dep:curve25519-dalek"]
-heapless = ["dep:heapless"]
+# Prefer allocator-backed collections over the fixed-capacity fallback.
 alloc = []
 
 [dependencies]
-heapless = { version = "0.9.3", default-features = false, optional = true }
+heapless = { version = "0.9.3", default-features = false }
 curve25519-dalek = { version = "4.1.3", default-features = false, features = ["zeroize"], optional = true }
 aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
 aes = { version = "0.9", default-features = false }
@@ -54,7 +52,6 @@ hex = "0.4"
 
 [[example]]
 name = "echo"
-required-features = ["heapless"]
 
 [[example]]
 name = "echo_alloc"

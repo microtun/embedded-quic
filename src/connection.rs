@@ -530,8 +530,8 @@ pub struct Stats {
 ///   Defaults to 256, enough for buffers up to 2048 bytes. See the README
 ///   for choosing capacities based on bandwidth-delay product.
 ///
-/// The connection does no I/O and does not allocate in `heapless` mode.
-/// In `alloc` mode bounded collections allocate on demand. Feed it datagrams with
+/// The connection does no I/O and does not allocate without the `alloc` feature.
+/// With `alloc` enabled, bounded collections allocate on demand. Feed it datagrams with
 /// [`handle_datagram`](Self::handle_datagram), drain outgoing datagrams with
 /// [`poll_transmit`](Self::poll_transmit), and drive timers with
 /// [`poll_timeout`](Self::poll_timeout) / [`handle_timeout`](Self::handle_timeout).

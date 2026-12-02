@@ -1,6 +1,6 @@
 //! Host demo: the same localhost UDP echo as `echo`, using the alloc backend.
 //!
-//!     cargo run --no-default-features --features alloc,curve25519 --example echo_alloc
+//!     cargo run --features alloc --example echo_alloc
 //!
 //! For P-256 only:
 //!     cargo run --no-default-features --features alloc --example echo_alloc

@@ -1,14 +1,16 @@
 //! Host demo: an embedded-quic client and server over localhost UDP, using
-//! the heapless backend and fixed-size application buffers.
+//! fixed-size application buffers and stack-allocated connections.
 //!
 //!     cargo run --example echo
 //!
 //! For P-256 only:
-//!     cargo run --no-default-features --features heapless --example echo
+//!     cargo run --no-default-features --example echo
 //!
-//! The QUIC state and application buffers do not require a heap. This host
-//! driver uses std for UDP, timing and logging; on an MCU, replace those and
-//! OsRng with your network stack, hardware timer, logger and TRNG.
+//! Without `alloc`, the QUIC state and application buffers do not require a
+//! heap. This example also builds with `alloc` enabled, in which case some
+//! internal collections allocate. This host driver uses std for UDP, timing
+//! and logging; on an MCU, replace those and OsRng with your network stack,
+//! hardware timer, logger and TRNG.
 
 use embedded_quic::{Config, Connection, Event, Identity, Instant, PeerAuth};
 use rand::{RngCore, rngs::OsRng};
@@ -72,7 +74,7 @@ fn main() {
         .connect(server_sock.local_addr().unwrap())
         .unwrap();
 
-    // Fixed-capacity connection state. The host has enough stack space for
+    // Stack-allocated connections. The host has enough stack space for
     // these locals; on a small MCU, place them in static storage instead.
     let mut server = Connection::<'_>::new();
     let mut client = Connection::<'_>::new();
