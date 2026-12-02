@@ -4,6 +4,11 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+// Cargo features are additive, so heapless must remain a dependency for
+// allocator-free builds even when alloc replaces its collections.
+#[cfg(feature = "alloc")]
+use heapless as _;
+
 pub mod codec;
 mod config;
 mod connection;
@@ -22,7 +27,7 @@ pub use config::{Config, Identity, PeerAuth};
 pub use connection::{CloseReason, Connection, Event, Stats};
 #[cfg(feature = "alloc")]
 pub use endpoint::HeapStore;
-pub use endpoint::{ArrayStore, ConnHandle, Endpoint, Handled, RetryTokens};
+pub use endpoint::{AdmissionLimits, ArrayStore, ConnHandle, Endpoint, Handled, RetryTokens};
 pub use packet::Version;
 pub use stream::StreamId;
 pub use types::*;

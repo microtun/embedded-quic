@@ -351,18 +351,13 @@ fn run_our_client(
             updated = true;
         }
         let mut b = [0u8; 1024];
-        loop {
-            match c.stream_read(id, &mut b) {
-                Ok((n, fin)) => {
-                    echoed.extend_from_slice(&b[..n]);
-                    if fin {
-                        assert_eq!(echoed, data, "echo mismatch");
-                        c.close(now, 0, "done");
-                        closed_at = Some(now);
-                        break;
-                    }
-                }
-                Err(_) => break,
+        while let Ok((n, fin)) = c.stream_read(id, &mut b) {
+            echoed.extend_from_slice(&b[..n]);
+            if fin {
+                assert_eq!(echoed, data, "echo mismatch");
+                c.close(now, 0, "done");
+                closed_at = Some(now);
+                break;
             }
         }
         false
@@ -428,14 +423,19 @@ fn our_client_vs_quinn_with(
     eprintln!("client stats: {:?}", conn.stats());
 }
 
-#[test]
-fn client_connects_to_single_group_servers() {
+fn supported_test_groups() -> impl Iterator<Item = &'static dyn rustls::crypto::SupportedKxGroup> {
     use rustls::crypto::ring::kx_group::SECP256R1;
-    for group in [
+    [
         #[cfg(feature = "curve25519")]
         rustls::crypto::ring::kx_group::X25519,
         SECP256R1,
-    ] {
+    ]
+    .into_iter()
+}
+
+#[test]
+fn client_connects_to_single_group_servers() {
+    for group in supported_test_groups() {
         let p = CryptoProvider {
             kx_groups: vec![group],
             ..rustls::crypto::ring::default_provider()
@@ -503,16 +503,11 @@ fn run_our_server(
                 continue;
             }
             let mut b = [0u8; 1024];
-            loop {
-                match c.stream_read(*id, &mut b) {
-                    Ok((n, fin)) => {
-                        data.extend_from_slice(&b[..n]);
-                        if fin {
-                            *echoed = true;
-                            break;
-                        }
-                    }
-                    Err(_) => break,
+            while let Ok((n, fin)) = c.stream_read(*id, &mut b) {
+                data.extend_from_slice(&b[..n]);
+                if fin {
+                    *echoed = true;
+                    break;
                 }
             }
         }
@@ -636,12 +631,8 @@ fn server_key_update() {
 /// Force a retry for each group by sending only a P-384 share in ClientHello1.
 #[test]
 fn server_hello_retry_request() {
-    use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1};
-    for group in [
-        #[cfg(feature = "curve25519")]
-        rustls::crypto::ring::kx_group::X25519,
-        SECP256R1,
-    ] {
+    use rustls::crypto::ring::kx_group::SECP384R1;
+    for group in supported_test_groups() {
         let p = CryptoProvider {
             kx_groups: vec![SECP384R1, group],
             ..rustls::crypto::ring::default_provider()

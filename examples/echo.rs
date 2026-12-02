@@ -3,8 +3,8 @@
 //!
 //!     cargo run --example echo
 //!
-//! For P-256 only:
-//!     cargo run --no-default-features --example echo
+//! To additionally enable X25519:
+//!     cargo run --features curve25519 --example echo
 //!
 //! Without `alloc`, the QUIC state and application buffers do not require a
 //! heap. This example also builds with `alloc` enabled, in which case some

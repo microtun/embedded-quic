@@ -74,7 +74,7 @@ impl Instant {
     }
     #[inline]
     pub const fn from_millis(ms: u64) -> Self {
-        Self(ms * 1000)
+        Self(ms.saturating_mul(1000))
     }
     #[inline]
     pub const fn as_micros(self) -> u64 {

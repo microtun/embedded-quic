@@ -4,7 +4,7 @@
 //! connections yourself, or [`Endpoint`] to have them routed for you.
 
 use crate::config::Config;
-use crate::connection::{Connection, Event};
+use crate::connection::{Connection, Event, MIN_STATELESS_RESET_LEN};
 use crate::crypto;
 use crate::packet::{self, HeaderForm, LongType, MIN_INITIAL_SIZE, VERSION_1, VERSION_2, Version};
 use crate::transport_params::MAX_UDP_PAYLOAD_SIZE;
@@ -383,12 +383,14 @@ impl<'a, A, const N: usize, const S: usize, const B: usize, const P: usize, cons
         Some(i)
     }
     fn remove(&mut self, i: usize) {
+        self.slots[i].conn.release_slot_secrets();
         self.used[i] = false;
         self.slots[i].peer = None;
     }
 }
 
 /// Connections allocated on demand, up to `max` at once (requires `alloc`).
+/// Construction can require an intermediate stack allocation depending on optimization.
 #[cfg(feature = "alloc")]
 pub struct HeapStore<
     'a,
@@ -477,6 +479,32 @@ pub enum Handled {
     Dropped,
 }
 
+/// Bounded server admission policy. Counts new Initial attempts, not existing connections.
+/// Address identity is the endpoint's `A` (often an IP/port pair).
+#[derive(Clone, Copy, Debug)]
+pub struct AdmissionLimits {
+    pub max_pending: usize,
+    pub max_pending_per_address: usize,
+    pub attempts_per_second: u32,
+    pub attempts_per_address_per_second: u32,
+}
+impl AdmissionLimits {
+    pub const DEFAULT: Self = Self {
+        max_pending: 8,
+        max_pending_per_address: 2,
+        attempts_per_second: 32,
+        attempts_per_address_per_second: 8,
+    };
+}
+impl Default for AdmissionLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+const ADMISSION_ADDRESSES: usize = 16;
+const ADMISSION_WINDOW_US: u64 = 1_000_000;
+
 /// A server endpoint: routes datagrams to connections by connection ID.
 ///
 /// `A` is your address type (e.g. `SocketAddr`, or an IP/port tuple).
@@ -495,6 +523,10 @@ pub struct Endpoint<
     cfg: &'a Config<'a>,
     store: St,
     retry: Option<RetryTokens>,
+    admission: AdmissionLimits,
+    admission_window: Instant,
+    admission_count: u32,
+    admission_addresses: [Option<(A, u32)>; ADMISSION_ADDRESSES],
     rr: usize,
     next_generation: u64,
     _a: core::marker::PhantomData<A>,
@@ -517,6 +549,10 @@ where
             cfg,
             store,
             retry: None,
+            admission: AdmissionLimits::DEFAULT,
+            admission_window: Instant(0),
+            admission_count: 0,
+            admission_addresses: [None; ADMISSION_ADDRESSES],
             rr: 0,
             next_generation: 1,
             _a: core::marker::PhantomData,
@@ -528,6 +564,78 @@ where
     /// servers reachable from untrusted networks. Pass `None` to disable.
     pub fn set_retry(&mut self, tokens: Option<RetryTokens>) {
         self.retry = tokens;
+    }
+
+    /// Configure handshake admission. Choose a pending limit below the store
+    /// capacity if other connections need reserved capacity. Zero limits reject
+    /// new connection allocations (stateless Retry can still be generated).
+    /// Existing connections are unaffected. Limits use a one-second fixed window.
+    pub fn set_admission_limits(&mut self, limits: AdmissionLimits) {
+        self.admission = limits;
+    }
+
+    fn admit_attempt(&mut self, now: Instant, from: A) -> bool {
+        if now.since(self.admission_window) >= ADMISSION_WINDOW_US {
+            self.admission_window = now;
+            self.admission_count = 0;
+            self.admission_addresses = [None; ADMISSION_ADDRESSES];
+        }
+        if self.admission_count >= self.admission.attempts_per_second {
+            return false;
+        }
+        let Some(i) = self
+            .admission_addresses
+            .iter()
+            .position(|v| v.is_some_and(|(a, _)| a == from))
+            .or_else(|| self.admission_addresses.iter().position(Option::is_none))
+        else {
+            // Fail closed rather than let rotating addresses evict rate history.
+            return false;
+        };
+        let count = self.admission_addresses[i].map_or(0, |(_, n)| n);
+        if count >= self.admission.attempts_per_address_per_second {
+            return false;
+        }
+        self.admission_addresses[i] = Some((from, count + 1));
+        self.admission_count += 1;
+        true
+    }
+
+    fn admit_slot(&self, from: A) -> bool {
+        let mut total = 0;
+        let mut same = 0;
+        for i in 0..self.store.len() {
+            if let Some(slot) = self.store.get_ref(i).filter(|s| s.conn.admission_pending()) {
+                total += 1;
+                if slot.peer == Some(from) {
+                    same += 1;
+                }
+            }
+        }
+        total < self.admission.max_pending && same < self.admission.max_pending_per_address
+    }
+
+    fn reset_fallback(&mut self, now: Instant, from: A, datagram: &[u8]) -> Handled {
+        if datagram.len() < MIN_STATELESS_RESET_LEN || datagram[0] & 0xc0 != 0x40 {
+            return Handled::Dropped;
+        }
+        for i in 0..self.store.len() {
+            let Some(slot) = self.store.get(i) else {
+                continue;
+            };
+            Self::sync_path(slot);
+            let path = if slot.peer == Some(from) {
+                Some(slot.conn.active_path())
+            } else {
+                slot.candidate_peer
+                    .filter(|(_, a)| *a == from)
+                    .map(|(id, _)| id)
+            };
+            if path.is_some_and(|path| slot.conn.try_stateless_reset(now, path, datagram)) {
+                return Handled::Delivered(ConnHandle(i, slot.generation));
+            }
+        }
+        Handled::Dropped
     }
 
     pub fn connection(&mut self, h: ConnHandle) -> Option<&mut Connection<'a, S, B, P, M>> {
@@ -570,7 +678,7 @@ where
         mut rng: impl FnMut(&mut [u8]),
     ) -> Handled {
         match peek(datagram) {
-            Route::Drop => Handled::Dropped,
+            Route::Drop => self.reset_fallback(now, from, datagram),
             Route::UnsupportedVersion { respond: true } => {
                 match write_version_negotiation(datagram, reply) {
                     Some(n) => Handled::Reply(n),
@@ -581,12 +689,21 @@ where
             Route::Existing { dcid } => match self.find(&dcid) {
                 Some(i) => {
                     let slot = self.store.get(i).unwrap();
-                    if !Self::deliver(slot, now, from, datagram) {
-                        return Handled::Dropped;
+                    let (routed, processed) = Self::deliver(slot, now, from, datagram);
+                    let handle = ConnHandle(i, slot.generation);
+                    if !processed {
+                        let reset = self.reset_fallback(now, from, datagram);
+                        if reset != Handled::Dropped {
+                            return reset;
+                        }
                     }
-                    Handled::Delivered(ConnHandle(i, slot.generation))
+                    if routed {
+                        Handled::Delivered(handle)
+                    } else {
+                        Handled::Dropped
+                    }
                 }
-                None => Handled::Dropped,
+                None => self.reset_fallback(now, from, datagram),
             },
             Route::Initial { dcid, acceptable } => {
                 if let Some(i) = self.find(&dcid) {
@@ -620,6 +737,9 @@ where
                             };
                         }
                     }
+                }
+                if !self.admit_slot(from) || !self.admit_attempt(now, from) {
+                    return Handled::Dropped;
                 }
                 let generation = self.next_generation;
                 let Some(next_generation) = generation.checked_add(1) else {
@@ -669,36 +789,42 @@ where
         now: Instant,
         from: A,
         datagram: &mut [u8],
-    ) -> bool {
+    ) -> (bool, bool) {
         Self::sync_path(slot);
         if slot.peer == Some(from) {
-            slot.conn
-                .handle_datagram_on_path(now, slot.conn.active_path(), datagram);
+            let processed =
+                slot.conn
+                    .handle_datagram_on_path_checked(now, slot.conn.active_path(), datagram);
             Self::sync_path(slot);
-            return true;
+            return (true, processed);
         }
         let path = match slot.candidate_peer {
             Some((id, address)) if address == from => id,
-            Some(_) => return false, // one bounded candidate per connection
+            Some(_) => return (false, false), // one bounded candidate per connection
             None if slot.next_path != u64::MAX => PathId(slot.next_path),
-            None => return false,
+            None => return (false, false),
         };
         // A routed CID is not proof of authenticity. Only keep the new address
         // if the connection actually accepted an authenticated packet on it.
-        slot.conn.handle_datagram_on_path(now, path, datagram);
+        let processed = slot
+            .conn
+            .handle_datagram_on_path_checked(now, path, datagram);
         if slot.conn.candidate_path() == Some(path) || slot.conn.active_path() == path {
             if slot.candidate_peer.is_none() {
                 let Some(next) = slot.next_path.checked_add(1) else {
-                    return false;
+                    return (false, false);
                 };
                 slot.next_path = next;
             }
             slot.candidate_peer = Some((path, from));
             Self::sync_path(slot);
-            true
+            (true, processed)
         } else {
             Self::sync_path(slot);
-            false
+            (
+                processed && slot.conn.close_reason() == Some(crate::CloseReason::StatelessReset),
+                processed,
+            )
         }
     }
 
@@ -949,6 +1075,63 @@ mod admission_tests {
                 *x = k;
             }
         }
+    }
+
+    #[test]
+    fn admission_is_bounded_and_recovers_after_window() {
+        let (_, sc) = retry_setup(Version::V1);
+        let mut ep = Endpoint::new(sc, ArrayStore::<u8, 1, 1, 64>::new());
+        ep.set_admission_limits(AdmissionLimits {
+            max_pending: 1,
+            max_pending_per_address: 1,
+            attempts_per_second: 2,
+            attempts_per_address_per_second: 1,
+        });
+        assert!(ep.admit_attempt(Instant(0), 1));
+        assert!(!ep.admit_attempt(Instant(1), 1));
+        assert!(ep.admit_attempt(Instant(2), 2));
+        assert!(!ep.admit_attempt(Instant(3), 3));
+        assert!(ep.admit_attempt(Instant(ADMISSION_WINDOW_US), 1));
+        ep.set_admission_limits(AdmissionLimits {
+            max_pending: 0,
+            ..AdmissionLimits::DEFAULT
+        });
+        assert!(!ep.admit_slot(1));
+    }
+
+    #[test]
+    fn reset_without_routable_cid_reaches_correct_connection() {
+        let (cc, sc) = retry_setup(Version::V1);
+        let mut client = Connection::<1, 64>::new();
+        client.connect(cc, Instant(0), counter_rng()).unwrap();
+        let mut ep = Endpoint::new(sc, ArrayStore::<u8, 1, 1, 64>::new());
+        let mut buf = [0; MIN_INITIAL_SIZE];
+        let mut reply = [0; MAX_RETRY_PACKET_LEN];
+        let n = client.poll_transmit(Instant(0), &mut buf).unwrap();
+        let Handled::Accepted(h) =
+            ep.handle_datagram(Instant(0), 1, &mut buf[..n], &mut reply, counter_rng())
+        else {
+            panic!("initial not accepted")
+        };
+        ep.connection(h)
+            .unwrap()
+            .set_reset_token_for_test([0xC3; 16]);
+        let mut reset = [0xA5; 32];
+        reset[0] = 0x40;
+        reset[16..].fill(0xC3);
+        assert!(ep.find(&ConnectionId::new(&reset[1..9]).unwrap()).is_none());
+        assert_eq!(
+            ep.handle_datagram(Instant(1), 2, &mut reset, &mut reply, counter_rng()),
+            Handled::Dropped
+        );
+        assert_eq!(
+            ep.handle_datagram(Instant(2), 1, &mut reset, &mut reply, counter_rng()),
+            Handled::Delivered(h)
+        );
+        assert_eq!(
+            ep.connection(h).unwrap().close_reason(),
+            Some(crate::CloseReason::StatelessReset)
+        );
     }
 
     #[test]

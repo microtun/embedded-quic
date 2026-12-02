@@ -17,7 +17,7 @@ uses fixed-capacity collections; an allocator is not required.
 | Feature | Default | Purpose |
 | --- | --- | --- |
 | `alloc` | No | Allocator-backed collections and `HeapStore` |
-| `curve25519` | Yes | X25519 key exchange in addition to P-256 |
+| `curve25519` | No | X25519 key exchange in addition to P-256 |
 
 `heapless` is an unconditional dependency, not a feature. Without `alloc`, the
 library uses fixed-capacity collections. Enabling `alloc` takes precedence at
@@ -32,9 +32,16 @@ supported. To select the allocator-backed configuration:
 embedded-quic = { version = "0.1.0", features = ["alloc"] }
 ```
 
-For P-256-only builds, set `default-features = false` and optionally enable
-`alloc` if allocator-backed collections are desired. The `alloc` feature requires
-a global allocator on bare-metal targets.
+P-256 is the default key exchange. To enable X25519 as well, opt in to
+`curve25519`:
+
+```toml
+[dependencies]
+embedded-quic = { version = "0.1.0", features = ["curve25519"] }
+```
+
+The `alloc` and `curve25519` features can be enabled independently or together.
+The `alloc` feature requires a global allocator on bare-metal targets.
 Use a recent stable Rust toolchain (edition 2024); no minimum supported Rust
 version is promised for this release.
 
@@ -72,7 +79,7 @@ production traffic.
 
 - **Transport (RFC 9000, RFC 9002, RFC 9369).** Bidirectional and unidirectional streams, stream and connection flow control, ACK-based loss recovery, probe timeouts (PTO), and NewReno congestion control.
 - **Paths.** NAT rebinding and client-initiated migration with path validation. Optional stateless Retry costs one round trip and validates the client address before reserving a server connection slot.
-- **TLS 1.3 (RFC 8446, RFC 9001).** `TLS_AES_128_GCM_SHA256`, P-256 ECDHE, and QUIC key updates. The default `curve25519` feature also enables X25519. ALPN is required. Client SNI is optional.
+- **TLS 1.3 (RFC 8446, RFC 9001).** `TLS_AES_128_GCM_SHA256`, P-256 ECDHE, and QUIC key updates. The optional `curve25519` feature also enables X25519. ALPN is required. Client SNI is optional.
 - **Authentication (RFC 7250).** P-256 raw public keys with `ecdsa_secp256r1_sha256`. Provision pins as 65-byte uncompressed SEC1 points. Servers can pin client keys for mutual authentication.
 
 ## Unsupported

@@ -7,7 +7,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export RUST_MIN_STACK="${RUST_MIN_STACK:-16777216}"
 
 cargo fmt --all -- --check
-for feature_args in '' '--no-default-features' '--features alloc' '--no-default-features --features alloc'; do
+for feature_args in '' '--features curve25519' '--features alloc' '--features alloc,curve25519'; do
     read -r -a flags <<< "$feature_args"
     echo "=== Validating ${feature_args:-default features} ==="
     cargo test --locked "${flags[@]}" --all-targets

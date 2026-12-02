@@ -207,6 +207,7 @@ pub struct Tls {
     // A client receiving a request without its signing scheme sends an empty
     // Certificate and skips CertificateVerify (RFC 8446 §4.4.2).
     client_auth_no_sig: bool,
+    client_rpk_negotiated: bool,
     // Zero until this server requests a group. A retry binds ClientHello2
     // to that group and to the digest of the invariant fields below.
     hrr_group: u16,
@@ -240,6 +241,7 @@ impl Tls {
         master: [0; 32],
         client_auth: false,
         client_auth_no_sig: false,
+        client_rpk_negotiated: false,
         hrr_group: 0,
         hrr_invariants: [0; 32],
         peer_key: None,
@@ -270,7 +272,11 @@ impl Tls {
         self.state = State::Complete;
     }
     pub fn peer_key(&self) -> Option<&[u8; 65]> {
-        self.peer_key.as_ref()
+        if self.is_complete() {
+            self.peer_key.as_ref()
+        } else {
+            None
+        }
     }
     /// The peer's transport parameters, once received.
     pub fn peer_params(&self) -> Option<TransportParams> {
@@ -677,6 +683,7 @@ impl Tls {
                     if d.u8().map_err(dec)? != CERT_TYPE_RPK {
                         return Err(illegal("tls: client cert type not RPK"));
                     }
+                    self.client_rpk_negotiated = true;
                 }
                 ext::SERVER_NAME if cfg.server_name.is_some() && data.is_empty() => {}
                 _ => {
@@ -892,7 +899,7 @@ impl Tls {
         self.record_handshake(msg);
         self.derive_app();
         if self.client_auth {
-            let id = if self.client_auth_no_sig {
+            let id = if self.client_auth_no_sig || !self.client_rpk_negotiated {
                 None
             } else {
                 cfg.identity
@@ -1465,7 +1472,7 @@ fn discard_session_ticket(body: &[u8]) -> Result<(), TransportError> {
 #[test]
 fn alpn_selects_late_offers_and_validates_the_entire_list() {
     let mut encoded = [0u8; 34];
-    for (i, pair) in encoded.chunks_exact_mut(2).enumerate() {
+    for (i, pair) in encoded.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         pair[0] = 1;
         pair[1] = i as u8;
     }
@@ -1677,6 +1684,84 @@ mod validation_tests {
     }
 
     #[test]
+    fn candidate_peer_key_hidden_until_finished() {
+        let identity = Identity::from_secret_bytes(&[1; 32]).unwrap();
+        let pins = [identity.public_key()];
+        let mut cfg = Config::new(&[b"test"]);
+        cfg.peer_auth = PeerAuth::Pinned(&pins);
+        let mut tls = Tls::EMPTY;
+        tls.is_client = true;
+        tls.state = State::WaitServerCert;
+        tls.transcript = Some(Sha256::new());
+        let mut buf = [0; 128];
+        let mut w = Writer::new(&mut buf);
+        w.u8(hs::CERTIFICATE).unwrap();
+        w.vec24(|w| {
+            w.u8(0)?;
+            w.vec24(|w| {
+                w.vec24(|w| w.bytes(identity.spki_der()))?;
+                w.u16(0)
+            })
+        })
+        .unwrap();
+        tls.read_message(&cfg, Level::Handshake, w.written(), &[], &mut NoOutput)
+            .unwrap();
+        assert_eq!(tls.peer_key, Some(pins[0]));
+        assert!(tls.peer_key().is_none());
+        let invalid_verify = [hs::CERTIFICATE_VERIFY, 0, 0, 5, 4, 3, 0, 1, 0];
+        assert!(
+            tls.read_message(&cfg, Level::Handshake, &invalid_verify, &[], &mut NoOutput)
+                .is_err()
+        );
+        assert!(tls.peer_key().is_none());
+    }
+
+    #[test]
+    fn client_certificate_is_empty_without_rpk_negotiation() {
+        struct Capture {
+            cert_len: Option<usize>,
+            verify: bool,
+        }
+        impl HandshakeSink for Capture {
+            fn write(&mut self, _: Level, msg: &[u8]) -> Result<(), TransportError> {
+                if msg[0] == hs::CERTIFICATE {
+                    self.cert_len = Some(msg.len());
+                }
+                if msg[0] == hs::CERTIFICATE_VERIFY {
+                    self.verify = true;
+                }
+                Ok(())
+            }
+        }
+        let identity = Identity::from_secret_bytes(&[1; 32]).unwrap();
+        let mut cfg = Config::new(&[b"test"]);
+        cfg.identity = Some(&identity);
+        for negotiated in [false, true] {
+            let mut tls = Tls::EMPTY;
+            tls.is_client = true;
+            tls.state = State::WaitServerFinished;
+            tls.transcript = Some(Sha256::new());
+            tls.client_auth = true;
+            tls.client_rpk_negotiated = negotiated;
+            let mac = Tls::finished_mac(&tls.s_hs, &tls.transcript_hash())
+                .finalize()
+                .into_bytes();
+            let mut msg = [0u8; 36];
+            msg[..4].copy_from_slice(&[hs::FINISHED, 0, 0, 32]);
+            msg[4..].copy_from_slice(&mac);
+            let mut capture = Capture {
+                cert_len: None,
+                verify: false,
+            };
+            tls.read_message(&cfg, Level::Handshake, &msg, &[], &mut capture)
+                .unwrap();
+            assert_eq!(capture.verify, negotiated);
+            assert_eq!(capture.cert_len == Some(8), !negotiated);
+            assert!(tls.is_complete());
+        }
+    }
+
+    #[test]
     fn client_hello_offers_only_enabled_groups() {
         struct Capture<'a>(&'a mut [u8]);
         impl HandshakeSink for Capture<'_> {
@@ -1788,7 +1873,7 @@ mod validation_tests {
     #[test]
     fn extension_limit_includes_unknown_types() {
         let mut data = [0u8; 4 * (MAX_EXTENSIONS + 1)];
-        for (i, entry) in data.chunks_exact_mut(4).enumerate() {
+        for (i, entry) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             entry[..2].copy_from_slice(&(0xfa00 + i as u16).to_be_bytes());
         }
         let mut r = Reader::new(&data);

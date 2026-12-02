@@ -2,8 +2,8 @@
 //!
 //!     cargo run --features alloc --example echo_alloc
 //!
-//! For P-256 only:
-//!     cargo run --no-default-features --features alloc --example echo_alloc
+//! To additionally enable X25519:
+//!     cargo run --features alloc,curve25519 --example echo_alloc
 //!
 //! Connections are constructed directly on the heap, and the reply uses a
 //! growable Vec. QUIC's logical capacity limits still apply. On a no_std

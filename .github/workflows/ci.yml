@@ -1,9 +1,11 @@
-name: Rust release checks
+name: Rust CI
 
 on:
   push:
+    branches: ['**']
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -16,9 +18,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        feature_args: ['', '--no-default-features', '--features alloc', '--no-default-features --features alloc']
+        feature_args: ['', '--features curve25519', '--features alloc', '--features alloc,curve25519']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install stable Rust
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
@@ -34,10 +38,12 @@ jobs:
     runs-on: ubuntu-latest
     needs: validate
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install stable Rust
         run: |
           rustup toolchain install stable --profile minimal
           rustup override set stable
       - run: cargo package --locked --list
-      - run: cargo publish --locked --dry-run
+      - run: cargo package --locked

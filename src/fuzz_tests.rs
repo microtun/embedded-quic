@@ -638,7 +638,7 @@ fn duplicate_ack_does_not_postpone_pto() {
     // An ACK for an already-acknowledged packet (pn 0) acknowledges nothing new.
     let mut payload = [0u8; 32];
     let mut w = Writer::new(&mut payload);
-    frame::write_ack(&mut w, [0u64..1u64].into_iter(), 0, 32).unwrap();
+    frame::write_ack(&mut w, core::iter::once(0u64..1u64), 0, 32).unwrap();
     let n = w.len();
     assert!(c.process_frames(later, APP, &payload[..n]).is_ok());
     assert_eq!(c.pto_anchor, anchor);

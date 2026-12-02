@@ -192,6 +192,7 @@ impl TransportParams {
         let mut r = Reader::new(buf);
         let mut seen: u32 = 0;
         while !r.is_empty() {
+            let start = r.position();
             let pid = r.varint().map_err(|_| err("truncated id"))?;
             let len = r.varint_usize().map_err(|_| err("invalid len"))?;
             let val = r.bytes(len).map_err(|_| err("truncated value"))?;
@@ -200,6 +201,18 @@ impl TransportParams {
                     return Err(err("duplicate parameter"));
                 }
                 seen |= 1 << pid;
+            } else {
+                // Unknown parameters also must be unique. Scan the validated
+                // prefix rather than allocate unbounded per-parameter state.
+                let mut prior = Reader::new(&buf[..start]);
+                while !prior.is_empty() {
+                    let previous = prior.varint().map_err(|_| err("truncated id"))?;
+                    let length = prior.varint_usize().map_err(|_| err("invalid len"))?;
+                    if previous == pid {
+                        return Err(err("duplicate parameter"));
+                    }
+                    prior.bytes(length).map_err(|_| err("truncated value"))?;
+                }
             }
             let int = || -> Result<u64, TransportError> {
                 let mut vr = Reader::new(val);
@@ -271,7 +284,20 @@ impl TransportParams {
                     p.disable_active_migration = true;
                 }
                 id::PREFERRED_ADDRESS => {
-                    // Accepted but never used: we don't migrate.
+                    // We do not use preferred addresses, but validate their wire format.
+                    let mut a = Reader::new(val);
+                    a.bytes(4 + 2 + 16 + 2)
+                        .map_err(|_| err("truncated preferred address"))?;
+                    let cid_len =
+                        a.u8().map_err(|_| err("missing preferred address cid"))? as usize;
+                    if !(1..=crate::types::MAX_CID_LEN).contains(&cid_len) {
+                        return Err(err("invalid preferred address cid length"));
+                    }
+                    a.bytes(cid_len + RESET_TOKEN_LEN)
+                        .map_err(|_| err("truncated preferred address"))?;
+                    if !a.is_empty() {
+                        return Err(err("trailing preferred address data"));
+                    }
                 }
                 id::ACTIVE_CONNECTION_ID_LIMIT => {
                     p.active_connection_id_limit = int()?;
@@ -316,6 +342,11 @@ impl TransportParams {
         if p.initial_scid.is_none() {
             return Err(err("missing initial_source_connection_id"));
         }
+        if seen & (1 << id::PREFERRED_ADDRESS) != 0
+            && p.initial_scid.is_some_and(|cid| cid.is_empty())
+        {
+            return Err(err("preferred address with zero-length initial cid"));
+        }
         if from_server && p.original_dcid.is_none() {
             return Err(err("missing original_destination_connection_id"));
         }
@@ -326,6 +357,52 @@ impl TransportParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_unknown_parameters_are_rejected() {
+        let mut buf = [0; 128];
+        let mut w = Writer::new(&mut buf);
+        w.varint(id::INITIAL_SCID).unwrap();
+        w.varint(0).unwrap();
+        w.varint(0x1234).unwrap();
+        w.varint(0).unwrap();
+        assert!(TransportParams::decode(w.written(), false).is_ok());
+        w.varint(0x1234).unwrap();
+        w.varint(0).unwrap();
+        assert_eq!(
+            TransportParams::decode(w.written(), false)
+                .unwrap_err()
+                .reason,
+            "duplicate parameter"
+        );
+    }
+
+    #[test]
+    fn preferred_address_is_validated_even_when_unused() {
+        let mut buf = [0; 128];
+        let mut w = Writer::new(&mut buf);
+        for id in [id::INITIAL_SCID, id::ORIGINAL_DCID] {
+            w.varint(id).unwrap();
+            w.varint(1).unwrap();
+            w.u8(1).unwrap();
+        }
+        w.varint(id::PREFERRED_ADDRESS).unwrap();
+        w.varint(42).unwrap();
+        let mut address = [0u8; 42];
+        address[0..4].copy_from_slice(&[192, 0, 2, 1]);
+        address[4..6].copy_from_slice(&443u16.to_be_bytes());
+        address[24] = 1;
+        w.bytes(&address).unwrap();
+        let n = w.len();
+        assert!(TransportParams::decode(&buf[..n], true).is_ok());
+        // The CID length field is the eighteenth byte from the end.
+        buf[n - 18] = 0;
+        assert_eq!(
+            TransportParams::decode(&buf[..n], true).unwrap_err().code,
+            code::TRANSPORT_PARAMETER_ERROR
+        );
+        assert!(TransportParams::decode(&buf[..n - 1], true).is_err());
+    }
 
     #[test]
     fn version_information_validation() {

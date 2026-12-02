@@ -3,8 +3,7 @@ use embedded_quic::{Connection, Instant};
 #[test]
 fn const_initialized_connection_is_idle() {
     // Const initialization is supported; object representation is not inspected.
-    const IDLE: Connection<'static, 4, 2048> = Connection::new();
-    let mut c = IDLE;
+    let mut c: Connection<'static, 4, 2048> = const { Connection::new() };
     assert!(!c.is_established());
     assert!(c.is_closed());
     assert!(c.close_reason().is_none());

@@ -27,6 +27,12 @@ pub const MIN_WINDOW: u64 = 2 * MAX_DATAGRAM as u64;
 /// Persistent congestion duration in PTO periods (RFC 9002 §7.6.1).
 pub const PERSISTENT_CONGESTION_THRESHOLD: u64 = 3;
 
+/// Time to replenish a sent packet's share of the congestion window.
+pub(crate) fn pacing_delay(bytes: usize, rtt_us: u64, cwnd: u64) -> u64 {
+    ((bytes as u128 * rtt_us.max(1) as u128).div_ceil(cwnd.max(1) as u128))
+        .clamp(1, u64::MAX as u128) as u64
+}
+
 pub struct Rtt {
     pub latest: u64,
     pub smoothed: u64,
@@ -67,26 +73,28 @@ impl Rtt {
         if handshake_confirmed {
             delay = delay.min(max_ack_delay);
         }
-        let adjusted = if latest >= self.min.saturating_add(delay) {
+        let adjusted = if latest.saturating_sub(self.min) >= delay {
             latest - delay
         } else {
             latest
         };
         let diff = self.smoothed.abs_diff(adjusted);
         // RFC 9002 §5.3: RTTVAR uses weight 1/4, smoothed RTT uses 1/8.
-        self.var = (3 * self.var + diff) / 4;
-        self.smoothed = (7 * self.smoothed + adjusted) / 8;
+        self.var = ((3 * self.var as u128 + diff as u128) / 4) as u64;
+        self.smoothed = ((7 * self.smoothed as u128 + adjusted as u128) / 8) as u64;
     }
 
     /// Base PTO duration without max_ack_delay or backoff.
     pub fn pto_base(&self) -> u64 {
         // RFC 9002 §6.2.1: allow four RTT deviations, at least one timer tick.
-        self.smoothed + (4 * self.var).max(GRANULARITY_US)
+        self.smoothed
+            .saturating_add(self.var.saturating_mul(4).max(GRANULARITY_US))
     }
 
     pub fn loss_delay(&self) -> u64 {
         // kTimeThreshold = 9/8 RTT (RFC 9002 §6.1.2).
-        ((self.latest.max(self.smoothed) * 9) / 8).max(GRANULARITY_US)
+        let rtt = self.latest.max(self.smoothed);
+        rtt.saturating_add(rtt / 8).max(GRANULARITY_US)
     }
 }
 
@@ -124,7 +132,7 @@ impl NewReno {
     }
 
     pub fn on_sent(&mut self, bytes: u64) {
-        self.in_flight += bytes;
+        self.in_flight = self.in_flight.saturating_add(bytes);
     }
 
     /// Remove from in-flight without congestion signal (discarded keys, Retry).
@@ -138,12 +146,12 @@ impl NewReno {
             return;
         }
         if self.window < self.ssthresh {
-            self.window += bytes;
+            self.window = self.window.saturating_add(bytes);
         } else {
-            self.acked_bytes += bytes;
+            self.acked_bytes = self.acked_bytes.saturating_add(bytes);
             if self.acked_bytes >= self.window {
                 self.acked_bytes -= self.window;
-                self.window += MAX_DATAGRAM as u64;
+                self.window = self.window.saturating_add(MAX_DATAGRAM as u64);
             }
         }
     }
@@ -226,4 +234,22 @@ impl SentPacket {
         stop: 0,
         ranges: Vec::new(),
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extreme_rtt_and_pacing_arithmetic_saturates() {
+        let mut r = Rtt::new(u64::MAX);
+        r.update(u64::MAX, 0, true, 0);
+        r.update(u64::MAX, 0, true, 0);
+        assert_eq!(r.smoothed, u64::MAX);
+        assert_eq!(r.pto_base(), u64::MAX);
+        assert_eq!(r.loss_delay(), u64::MAX);
+        assert_eq!(Instant::from_millis(u64::MAX), Instant(u64::MAX));
+        assert_eq!(pacing_delay(MAX_DATAGRAM, u64::MAX, 1), u64::MAX);
+        assert_eq!(pacing_delay(1200, 10_000, 12_000), 1000);
+    }
 }
