@@ -1,0 +1,534 @@
+//! QUIC frame parsing and encoding (RFC 9000 §19).
+
+use crate::codec::{BufferFull, Reader, Truncated, Writer, varint_len};
+use crate::types::{MAX_CID_LEN, MAX_STREAMS_LIMIT, RESET_TOKEN_LEN, TransportError, code};
+
+// STREAM frame type flags (RFC 9000 §19.8).
+const STREAM_OFF_BIT: u64 = 0x04;
+const STREAM_LEN_BIT: u64 = 0x02;
+const STREAM_FIN_BIT: u64 = 0x01;
+const STREAM_TYPE_MAX: u64 = 0x0f;
+/// PATH_CHALLENGE / PATH_RESPONSE data length (RFC 9000 §19.17–19.18).
+pub(crate) const PATH_DATA_LEN: usize = 8;
+/// One-byte type followed by eight opaque challenge/response bytes.
+pub(crate) const PATH_FRAME_LEN: usize = 1 + PATH_DATA_LEN;
+/// Local cap on outgoing CONNECTION_CLOSE reason text, in bytes.
+pub(crate) const MAX_CLOSE_REASON_LEN: usize = 64;
+// Conservative space reservations: one-byte frame type and maximum-width varints.
+pub(crate) const ONE_VARINT_FRAME_LEN: usize = 1 + crate::codec::MAX_VARINT_LEN;
+pub(crate) const TWO_VARINT_FRAME_LEN: usize = 1 + 2 * crate::codec::MAX_VARINT_LEN;
+pub(crate) const THREE_VARINT_FRAME_LEN: usize = 1 + 3 * crate::codec::MAX_VARINT_LEN;
+
+/// Frame type registry (RFC 9000 §19).
+pub mod ty {
+    pub const PADDING: u64 = 0x00;
+    pub const PING: u64 = 0x01;
+    pub const ACK: u64 = 0x02;
+    pub const ACK_ECN: u64 = 0x03;
+    pub const RESET_STREAM: u64 = 0x04;
+    pub const STOP_SENDING: u64 = 0x05;
+    pub const CRYPTO: u64 = 0x06;
+    pub const NEW_TOKEN: u64 = 0x07;
+    pub const STREAM: u64 = 0x08; // ..=0x0f
+    pub const MAX_DATA: u64 = 0x10;
+    pub const MAX_STREAM_DATA: u64 = 0x11;
+    pub const MAX_STREAMS_BIDI: u64 = 0x12;
+    pub const MAX_STREAMS_UNI: u64 = 0x13;
+    pub const DATA_BLOCKED: u64 = 0x14;
+    pub const STREAM_DATA_BLOCKED: u64 = 0x15;
+    pub const STREAMS_BLOCKED_BIDI: u64 = 0x16;
+    pub const STREAMS_BLOCKED_UNI: u64 = 0x17;
+    pub const NEW_CONNECTION_ID: u64 = 0x18;
+    pub const RETIRE_CONNECTION_ID: u64 = 0x19;
+    pub const PATH_CHALLENGE: u64 = 0x1a;
+    pub const PATH_RESPONSE: u64 = 0x1b;
+    pub const CONNECTION_CLOSE: u64 = 0x1c;
+    pub const CONNECTION_CLOSE_APP: u64 = 0x1d;
+    pub const HANDSHAKE_DONE: u64 = 0x1e;
+}
+
+/// Raw ACK range data; iterate with [`AckFrame::ranges`].
+#[derive(Clone, Copy, Debug)]
+pub struct AckFrame<'a> {
+    pub largest: u64,
+    pub delay: u64,
+    pub first_range: u64,
+    range_count: u64,
+    raw_ranges: &'a [u8],
+}
+
+impl<'a> AckFrame<'a> {
+    /// Iterate acknowledged packet-number ranges (inclusive), largest first.
+    pub fn ranges(&self) -> AckRangeIter<'a> {
+        AckRangeIter {
+            r: Reader::new(self.raw_ranges),
+            left: self.range_count,
+            next: Some((self.largest - self.first_range, self.largest)),
+        }
+    }
+}
+
+pub struct AckRangeIter<'a> {
+    r: Reader<'a>,
+    left: u64,
+    next: Option<(u64, u64)>,
+}
+
+impl Iterator for AckRangeIter<'_> {
+    type Item = (u64, u64);
+    fn next(&mut self) -> Option<(u64, u64)> {
+        let cur = self.next.take()?;
+        if self.left > 0 {
+            self.left -= 1;
+            // validated during parse
+            let gap = self.r.varint().ok()?;
+            let len = self.r.varint().ok()?;
+            // Gap encodes missing packets minus one; ranges are inclusive (§19.3.1).
+            let hi = cur.0 - gap - 2;
+            self.next = Some((hi - len, hi));
+        }
+        Some(cur)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Frame<'a> {
+    Padding,
+    Ping,
+    Ack(AckFrame<'a>),
+    ResetStream {
+        id: u64,
+        code: u64,
+        final_size: u64,
+    },
+    StopSending {
+        id: u64,
+        code: u64,
+    },
+    Crypto {
+        offset: u64,
+        data: &'a [u8],
+    },
+    NewToken,
+    Stream {
+        id: u64,
+        offset: u64,
+        data: &'a [u8],
+        fin: bool,
+    },
+    MaxData(u64),
+    MaxStreamData {
+        id: u64,
+        max: u64,
+    },
+    MaxStreams {
+        bidi: bool,
+        max: u64,
+    },
+    DataBlocked,
+    StreamDataBlocked {
+        id: u64,
+    },
+    StreamsBlocked {
+        bidi: bool,
+        max: u64,
+    },
+    NewConnectionId {
+        seq: u64,
+        retire_prior_to: u64,
+        cid: &'a [u8],
+        reset_token: [u8; RESET_TOKEN_LEN],
+    },
+    RetireConnectionId {
+        seq: u64,
+    },
+    PathChallenge([u8; PATH_DATA_LEN]),
+    PathResponse([u8; PATH_DATA_LEN]),
+    ConnectionClose {
+        app: bool,
+        code: u64,
+        frame_type: u64,
+        reason: &'a [u8],
+    },
+    HandshakeDone,
+}
+
+impl Frame<'_> {
+    /// Frames allowed in Initial/Handshake packets (RFC 9000 §12.4).
+    pub fn allowed_in_handshake(&self) -> bool {
+        matches!(
+            self,
+            Frame::Padding
+                | Frame::Ping
+                | Frame::Ack(_)
+                | Frame::Crypto { .. }
+                | Frame::ConnectionClose { app: false, .. }
+        )
+    }
+    /// Whether receipt requires an acknowledgement.
+    pub fn ack_eliciting(&self) -> bool {
+        !matches!(
+            self,
+            Frame::Padding | Frame::Ack(_) | Frame::ConnectionClose { .. }
+        )
+    }
+}
+
+fn trunc(_: Truncated) -> TransportError {
+    TransportError::frame("truncated frame")
+}
+
+/// Parse a single frame. Returns the frame and its type code.
+pub fn parse<'a>(r: &mut Reader<'a>) -> Result<(Frame<'a>, u64), TransportError> {
+    let t = r.varint().map_err(trunc)?;
+    let f = parse_body(t, r).map_err(|mut e| {
+        e.frame_type = t;
+        e
+    })?;
+    Ok((f, t))
+}
+
+fn parse_body<'a>(t: u64, r: &mut Reader<'a>) -> Result<Frame<'a>, TransportError> {
+    use ty::*;
+    let f = match t {
+        PADDING => {
+            // swallow runs of padding cheaply
+            while r.peek_u8() == Ok(0) {
+                r.u8().ok();
+            }
+            Frame::Padding
+        }
+        PING => Frame::Ping,
+        ACK | ACK_ECN => {
+            let largest = r.varint().map_err(trunc)?;
+            let delay = r.varint().map_err(trunc)?;
+            let range_count = r.varint().map_err(trunc)?;
+            let first_range = r.varint().map_err(trunc)?;
+            if first_range > largest {
+                return Err(TransportError::frame("ack range underflow"));
+            }
+            let start = r.position();
+            let raw = r.clone().rest();
+            let mut lo = largest - first_range;
+            for _ in 0..range_count {
+                let gap = r.varint().map_err(trunc)?;
+                let len = r.varint().map_err(trunc)?;
+                let hi = lo
+                    .checked_sub(gap + 2)
+                    .ok_or(TransportError::frame("ack gap underflow"))?;
+                lo = hi
+                    .checked_sub(len)
+                    .ok_or(TransportError::frame("ack len underflow"))?;
+            }
+            let used = r.position() - start;
+            if t == ACK_ECN {
+                // Three ECN counters: ECT(0), ECT(1), CE (RFC 9000 §19.3.2).
+                for _ in 0..3 {
+                    r.varint().map_err(trunc)?;
+                }
+            }
+            Frame::Ack(AckFrame {
+                largest,
+                delay,
+                first_range,
+                range_count,
+                raw_ranges: &raw[..used],
+            })
+        }
+        RESET_STREAM => Frame::ResetStream {
+            id: r.varint().map_err(trunc)?,
+            code: r.varint().map_err(trunc)?,
+            final_size: r.varint().map_err(trunc)?,
+        },
+        STOP_SENDING => Frame::StopSending {
+            id: r.varint().map_err(trunc)?,
+            code: r.varint().map_err(trunc)?,
+        },
+        CRYPTO => {
+            let offset = r.varint().map_err(trunc)?;
+            let len = r.varint().map_err(trunc)?;
+            if offset + len > crate::codec::VARINT_MAX {
+                return Err(TransportError::new(
+                    code::FRAME_ENCODING_ERROR,
+                    "crypto offset overflow",
+                ));
+            }
+            Frame::Crypto {
+                offset,
+                data: r
+                    .bytes(usize::try_from(len).map_err(|_| trunc(crate::codec::Truncated))?)
+                    .map_err(trunc)?,
+            }
+        }
+        NEW_TOKEN => {
+            let len = r.varint().map_err(trunc)?;
+            if len == 0 {
+                return Err(TransportError::frame("empty token"));
+            }
+            r.bytes(usize::try_from(len).map_err(|_| trunc(crate::codec::Truncated))?)
+                .map_err(trunc)?;
+            Frame::NewToken
+        }
+        STREAM..=STREAM_TYPE_MAX => {
+            let id = r.varint().map_err(trunc)?;
+            let offset = if t & STREAM_OFF_BIT != 0 {
+                r.varint().map_err(trunc)?
+            } else {
+                0
+            };
+            let data = if t & STREAM_LEN_BIT != 0 {
+                let len = r.varint().map_err(trunc)?;
+                r.bytes(usize::try_from(len).map_err(|_| trunc(crate::codec::Truncated))?)
+                    .map_err(trunc)?
+            } else {
+                r.rest()
+            };
+            if offset + data.len() as u64 > crate::codec::VARINT_MAX {
+                return Err(TransportError::new(
+                    code::FRAME_ENCODING_ERROR,
+                    "stream offset overflow",
+                ));
+            }
+            Frame::Stream {
+                id,
+                offset,
+                data,
+                fin: t & STREAM_FIN_BIT != 0,
+            }
+        }
+        MAX_DATA => Frame::MaxData(r.varint().map_err(trunc)?),
+        MAX_STREAM_DATA => Frame::MaxStreamData {
+            id: r.varint().map_err(trunc)?,
+            max: r.varint().map_err(trunc)?,
+        },
+        MAX_STREAMS_BIDI | MAX_STREAMS_UNI => {
+            let max = r.varint().map_err(trunc)?;
+            if max > MAX_STREAMS_LIMIT {
+                return Err(TransportError::frame("max_streams too large"));
+            }
+            Frame::MaxStreams {
+                bidi: t == MAX_STREAMS_BIDI,
+                max,
+            }
+        }
+        DATA_BLOCKED => {
+            r.varint().map_err(trunc)?;
+            Frame::DataBlocked
+        }
+        STREAM_DATA_BLOCKED => {
+            let id = r.varint().map_err(trunc)?;
+            r.varint().map_err(trunc)?;
+            Frame::StreamDataBlocked { id }
+        }
+        STREAMS_BLOCKED_BIDI | STREAMS_BLOCKED_UNI => {
+            let max = r.varint().map_err(trunc)?;
+            if max > MAX_STREAMS_LIMIT {
+                return Err(TransportError::frame("streams_blocked too large"));
+            }
+            Frame::StreamsBlocked {
+                bidi: t == STREAMS_BLOCKED_BIDI,
+                max,
+            }
+        }
+        NEW_CONNECTION_ID => {
+            let seq = r.varint().map_err(trunc)?;
+            let retire_prior_to = r.varint().map_err(trunc)?;
+            let cid = r.vec8().map_err(trunc)?;
+            if cid.is_empty() || cid.len() > MAX_CID_LEN || retire_prior_to > seq {
+                return Err(TransportError::frame("bad NEW_CONNECTION_ID"));
+            }
+            let mut reset_token = [0; RESET_TOKEN_LEN];
+            reset_token.copy_from_slice(r.bytes(RESET_TOKEN_LEN).map_err(trunc)?);
+            Frame::NewConnectionId {
+                seq,
+                retire_prior_to,
+                cid,
+                reset_token,
+            }
+        }
+        RETIRE_CONNECTION_ID => Frame::RetireConnectionId {
+            seq: r.varint().map_err(trunc)?,
+        },
+        PATH_CHALLENGE | PATH_RESPONSE => {
+            let mut d = [0; PATH_DATA_LEN];
+            d.copy_from_slice(r.bytes(PATH_DATA_LEN).map_err(trunc)?);
+            if t == PATH_CHALLENGE {
+                Frame::PathChallenge(d)
+            } else {
+                Frame::PathResponse(d)
+            }
+        }
+        CONNECTION_CLOSE | CONNECTION_CLOSE_APP => {
+            let app = t == CONNECTION_CLOSE_APP;
+            let code = r.varint().map_err(trunc)?;
+            let frame_type = if app { 0 } else { r.varint().map_err(trunc)? };
+            let len = r.varint().map_err(trunc)?;
+            let reason = r
+                .bytes(usize::try_from(len).map_err(|_| trunc(crate::codec::Truncated))?)
+                .map_err(trunc)?;
+            Frame::ConnectionClose {
+                app,
+                code,
+                frame_type,
+                reason,
+            }
+        }
+        HANDSHAKE_DONE => Frame::HandshakeDone,
+        _ => return Err(TransportError::frame("unknown frame type")),
+    };
+    Ok(f)
+}
+
+// ---------------------------------------------------------------------------
+// Encoding
+
+/// Encode an ACK frame from ascending ranges (half-open), emitting as many
+/// of the highest ranges as fit in `max_len` bytes. Returns the largest acked.
+pub fn write_ack<I>(
+    w: &mut Writer,
+    ranges: I,
+    delay: u64,
+    max_len: usize,
+) -> Result<u64, BufferFull>
+where
+    I: DoubleEndedIterator<Item = core::ops::Range<u64>> + Clone,
+{
+    let mut it = ranges.clone().rev();
+    let first = it.next().ok_or(BufferFull)?;
+    let largest = first.end - 1;
+    let first_range = first.end - 1 - first.start;
+    // count how many extra ranges fit
+    let mut size = 1 + varint_len(largest) + varint_len(delay) + varint_len(first_range) + 1;
+    if size > max_len {
+        return Err(BufferFull);
+    }
+    let mut count = 0u64;
+    let mut prev_lo = first.start;
+    for r in it.clone() {
+        let gap = prev_lo - r.end - 1;
+        let len = r.end - 1 - r.start;
+        let add = varint_len(gap) + varint_len(len);
+        if size + add > max_len || count >= 32 {
+            break;
+        }
+        size += add;
+        count += 1;
+        prev_lo = r.start;
+    }
+    w.varint(ty::ACK)?;
+    w.varint(largest)?;
+    w.varint(delay)?;
+    w.varint(count)?;
+    w.varint(first_range)?;
+    let mut prev_lo = first.start;
+    for r in it.take(count as usize) {
+        w.varint(prev_lo - r.end - 1)?;
+        w.varint(r.end - 1 - r.start)?;
+        prev_lo = r.start;
+    }
+    Ok(largest)
+}
+
+/// Overhead of a CRYPTO frame header for given offset/len.
+pub fn crypto_header_len(offset: u64, len: usize) -> usize {
+    1 + varint_len(offset) + varint_len(len as u64)
+}
+
+pub fn write_crypto_header(w: &mut Writer, offset: u64, len: usize) -> Result<(), BufferFull> {
+    w.varint(ty::CRYPTO)?;
+    w.varint(offset)?;
+    w.varint(len as u64)
+}
+
+/// Max header size of a STREAM frame with explicit length.
+pub fn stream_header_len(id: u64, offset: u64, len: usize) -> usize {
+    1 + varint_len(id) + if offset > 0 { varint_len(offset) } else { 0 } + varint_len(len as u64)
+}
+
+pub fn write_stream_header(
+    w: &mut Writer,
+    id: u64,
+    offset: u64,
+    len: usize,
+    fin: bool,
+) -> Result<(), BufferFull> {
+    let mut t = ty::STREAM | STREAM_LEN_BIT;
+    if offset > 0 {
+        t |= STREAM_OFF_BIT;
+    }
+    if fin {
+        t |= STREAM_FIN_BIT;
+    }
+    w.varint(t)?;
+    w.varint(id)?;
+    if offset > 0 {
+        w.varint(offset)?;
+    }
+    w.varint(len as u64)
+}
+
+pub fn write_close(
+    w: &mut Writer,
+    app: bool,
+    code: u64,
+    frame_type: u64,
+    reason: &[u8],
+) -> Result<(), BufferFull> {
+    // Local bound on transmitted reason text, not a QUIC wire limit.
+    let reason = &reason[..reason.len().min(MAX_CLOSE_REASON_LEN)];
+    if app {
+        w.varint(ty::CONNECTION_CLOSE_APP)?;
+        w.varint(code)?;
+    } else {
+        w.varint(ty::CONNECTION_CLOSE)?;
+        w.varint(code)?;
+        w.varint(frame_type)?;
+    }
+    w.varint(reason.len() as u64)?;
+    w.bytes(reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate std;
+    use std::vec::Vec;
+
+    #[test]
+    fn ack_roundtrip() {
+        let mut rs = crate::ranges::RangeSet::<8>::new();
+        rs.insert(0, 3);
+        rs.insert(5, 6);
+        rs.insert(10, 20);
+        let mut buf = [0u8; 64];
+        let mut w = Writer::new(&mut buf);
+        let largest = write_ack(&mut w, rs.iter(), 7, 64).unwrap();
+        assert_eq!(largest, 19);
+        let n = w.len();
+        let mut r = Reader::new(&buf[..n]);
+        let (f, _) = parse(&mut r).unwrap();
+        let Frame::Ack(a) = f else { panic!() };
+        let got: Vec<_> = a.ranges().collect();
+        assert_eq!(got, [(10, 19), (5, 5), (0, 2)]);
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn stream_frame() {
+        let mut buf = [0u8; 64];
+        let mut w = Writer::new(&mut buf);
+        write_stream_header(&mut w, 4, 100, 3, true).unwrap();
+        w.bytes(b"abc").unwrap();
+        let n = w.len();
+        let (f, _) = parse(&mut Reader::new(&buf[..n])).unwrap();
+        match f {
+            Frame::Stream {
+                id: 4,
+                offset: 100,
+                data: b"abc",
+                fin: true,
+            } => {}
+            _ => panic!("{f:?}"),
+        }
+    }
+}

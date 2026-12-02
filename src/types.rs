@@ -1,0 +1,183 @@
+//! Shared small types: connection IDs, time, errors.
+
+use core::fmt;
+
+/// Maximum QUIC v1 connection ID length (RFC 9000 §5.1).
+pub const MAX_CID_LEN: usize = 20;
+/// Length of connection IDs this implementation issues.
+pub const LOCAL_CID_LEN: usize = 8;
+/// Minimum client-chosen DCID length for the first Initial (RFC 9000 §7.2).
+pub(crate) const MIN_INITIAL_DCID_LEN: usize = 8;
+/// Stateless Reset Token length (RFC 9000 §10.3 and §19.15).
+pub(crate) const RESET_TOKEN_LEN: usize = 16;
+/// Maximum number of streams of one type (two low bits of a 62-bit stream ID
+/// identify initiator and direction; RFC 9000 §4.6).
+pub(crate) const MAX_STREAMS_LIMIT: u64 = 1 << 60;
+/// Bytes an unvalidated address may receive per byte received (RFC 9000 §8.1).
+pub(crate) const AMPLIFICATION_FACTOR: u64 = 3;
+
+/// A QUIC connection ID (0..=20 bytes).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct ConnectionId {
+    len: u8,
+    bytes: [u8; MAX_CID_LEN],
+}
+
+impl ConnectionId {
+    pub const EMPTY: Self = Self {
+        len: 0,
+        bytes: [0; MAX_CID_LEN],
+    };
+
+    pub fn new(b: &[u8]) -> Option<Self> {
+        if b.len() > MAX_CID_LEN {
+            return None;
+        }
+        let mut bytes = [0; MAX_CID_LEN];
+        bytes[..b.len()].copy_from_slice(b);
+        Some(Self {
+            len: b.len() as u8,
+            bytes,
+        })
+    }
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl fmt::Debug for ConnectionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for b in self.as_slice() {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Monotonic timestamp in microseconds. The origin is up to the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default, Hash)]
+pub struct Instant(pub u64);
+
+impl Instant {
+    #[inline]
+    pub const fn from_micros(us: u64) -> Self {
+        Self(us)
+    }
+    #[inline]
+    pub const fn from_millis(ms: u64) -> Self {
+        Self(ms * 1000)
+    }
+    #[inline]
+    pub const fn as_micros(self) -> u64 {
+        self.0
+    }
+    #[inline]
+    pub fn add_us(self, us: u64) -> Self {
+        Self(self.0.saturating_add(us))
+    }
+    #[inline]
+    pub fn since(self, earlier: Instant) -> u64 {
+        self.0.saturating_sub(earlier.0)
+    }
+}
+
+/// Opaque caller-assigned identifier of a local/remote network path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PathId(pub u64);
+impl PathId {
+    pub const INITIAL: Self = Self(0);
+}
+
+/// QUIC transport error codes (RFC 9000 §20.1).
+pub mod code {
+    pub const NO_ERROR: u64 = 0x0;
+    pub const INTERNAL_ERROR: u64 = 0x1;
+    pub const CONNECTION_REFUSED: u64 = 0x2;
+    pub const FLOW_CONTROL_ERROR: u64 = 0x3;
+    pub const STREAM_LIMIT_ERROR: u64 = 0x4;
+    pub const STREAM_STATE_ERROR: u64 = 0x5;
+    pub const FINAL_SIZE_ERROR: u64 = 0x6;
+    pub const FRAME_ENCODING_ERROR: u64 = 0x7;
+    pub const TRANSPORT_PARAMETER_ERROR: u64 = 0x8;
+    pub const CONNECTION_ID_LIMIT_ERROR: u64 = 0x9;
+    pub const PROTOCOL_VIOLATION: u64 = 0xa;
+    pub const INVALID_TOKEN: u64 = 0xb;
+    pub const APPLICATION_ERROR: u64 = 0xc;
+    pub const CRYPTO_BUFFER_EXCEEDED: u64 = 0xd;
+    pub const KEY_UPDATE_ERROR: u64 = 0xe;
+    pub const AEAD_LIMIT_REACHED: u64 = 0xf;
+    pub const NO_VIABLE_PATH: u64 = 0x10;
+    /// TLS alerts are carried as `CRYPTO_ERROR + alert`.
+    pub const CRYPTO_ERROR: u64 = 0x100;
+}
+
+/// A connection-fatal transport error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransportError {
+    pub code: u64,
+    pub frame_type: u64,
+    pub reason: &'static str,
+}
+
+impl TransportError {
+    pub const fn new(code: u64, reason: &'static str) -> Self {
+        Self {
+            code,
+            frame_type: 0,
+            reason,
+        }
+    }
+    pub const fn proto(reason: &'static str) -> Self {
+        Self::new(code::PROTOCOL_VIOLATION, reason)
+    }
+    pub const fn frame(reason: &'static str) -> Self {
+        Self::new(code::FRAME_ENCODING_ERROR, reason)
+    }
+    pub const fn tls(alert: u8, reason: &'static str) -> Self {
+        Self::new(code::CRYPTO_ERROR + alert as u64, reason)
+    }
+    pub const fn internal(reason: &'static str) -> Self {
+        Self::new(code::INTERNAL_ERROR, reason)
+    }
+}
+
+/// Errors returned from the public API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The output buffer is too small.
+    BufferTooSmall,
+    /// The operation is not valid in the current connection state.
+    InvalidState,
+    /// Configuration is missing something required (e.g. server identity).
+    InvalidConfig(&'static str),
+    /// No stream with this ID exists (or it has been fully closed).
+    UnknownStream,
+    /// The peer's stream limit (or local slot capacity) prevents opening a stream.
+    StreamLimit,
+    /// Writing on a stream whose send side is finished or reset, or reading a
+    /// receive-only side the wrong way.
+    StreamClosed,
+    /// Peer reset the stream with this application error code.
+    StreamReset(u64),
+    /// Peer asked us to stop sending (STOP_SENDING) with this code.
+    StopSending(u64),
+    /// Nothing can be done right now (no buffer space / no data).
+    WouldBlock,
+    /// The connection is closed.
+    Closed,
+}
+
+impl From<crate::codec::BufferFull> for Error {
+    fn from(_: crate::codec::BufferFull) -> Self {
+        Error::BufferTooSmall
+    }
+}

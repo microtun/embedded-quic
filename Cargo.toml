@@ -1,0 +1,65 @@
+[package]
+name = "embedded-quic"
+version = "0.1.0"
+edition = "2024"
+description = "A lightweight, heap-optional QUIC implementation for embedded Rust."
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+documentation = "https://docs.rs/embedded-quic"
+keywords = ["quic", "embedded", "no-std", "tls", "sans-io"]
+categories = ["embedded", "network-programming", "no-std"]
+include = [
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+    "/src/**",
+    "/examples/**",
+    "/tests/**",
+]
+
+# The storage backends are mutually exclusive. Build docs with the default
+# heapless + curve25519 configuration, not with all features enabled.
+[package.metadata.docs.rs]
+all-features = false
+no-default-features = false
+
+[features]
+default = ["heapless", "curve25519"]
+curve25519 = ["dep:curve25519-dalek"]
+heapless = ["dep:heapless"]
+alloc = []
+
+[dependencies]
+heapless = { version = "0.9.3", default-features = false, optional = true }
+curve25519-dalek = { version = "4.1.3", default-features = false, features = ["zeroize"], optional = true }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
+aes = { version = "0.9", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+zeroize = { version = "1", default-features = false }
+hkdf = { version = "0.13", default-features = false }
+hmac = { version = "0.13", default-features = false }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh", "arithmetic"] }
+subtle = { version = "2.6", default-features = false }
+
+[dev-dependencies]
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+tokio = { version = "1", features = ["full"] }
+p256 = { version = "0.14", features = ["pkcs8", "alloc", "ecdsa", "ecdh", "arithmetic"] }
+rand = "0.8"
+hex = "0.4"
+
+[[example]]
+name = "echo"
+required-features = ["heapless"]
+
+[[example]]
+name = "echo_alloc"
+required-features = ["alloc"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
