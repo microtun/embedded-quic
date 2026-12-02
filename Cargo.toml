@@ -2,10 +2,11 @@
 name = "embedded-quic"
 version = "0.1.0"
 edition = "2024"
-description = "A lightweight, heap-optional QUIC implementation for embedded Rust."
+description = "A `no_std` QUIC client and server for microcontrollers."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 documentation = "https://docs.rs/embedded-quic"
+repository = "https://github.com/microtun/embedded-quic"
 keywords = ["quic", "embedded", "no-std", "tls", "sans-io"]
 categories = ["embedded", "network-programming", "no-std"]
 include = [
