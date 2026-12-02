@@ -7,6 +7,47 @@ use crate::types::MAX_CID_LEN;
 
 /// QUIC v1 version identifier (RFC 9000 §15).
 pub const VERSION_1: u32 = 0x0000_0001;
+/// QUIC v2 version identifier (RFC 9369 §3.1).
+pub const VERSION_2: u32 = 0x6b33_43cf;
+
+/// Supported QUIC wire versions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Version {
+    #[default]
+    V1,
+    V2,
+}
+
+impl Version {
+    pub const fn wire(self) -> u32 {
+        match self {
+            Self::V1 => VERSION_1,
+            Self::V2 => VERSION_2,
+        }
+    }
+
+    pub const fn from_wire(wire: u32) -> Option<Self> {
+        match wire {
+            VERSION_1 => Some(Self::V1),
+            VERSION_2 => Some(Self::V2),
+            _ => None,
+        }
+    }
+
+    /// Long-header type bits before shifting into the first byte.
+    pub(crate) const fn long_type(self, ty: LongType) -> u8 {
+        let v1 = match ty {
+            LongType::Initial => INITIAL_TYPE,
+            LongType::ZeroRtt => ZERO_RTT_TYPE,
+            LongType::Handshake => HANDSHAKE_TYPE,
+            LongType::Retry => RETRY_TYPE,
+        };
+        match self {
+            Self::V1 => v1,
+            Self::V2 => (v1 + 1) & LONG_TYPE_MASK,
+        }
+    }
+}
 /// Minimum size of datagrams carrying ack-eliciting Initial packets.
 pub const MIN_INITIAL_SIZE: usize = 1200;
 
@@ -70,7 +111,7 @@ pub struct Header<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Malformed;
 
-/// Parse the invariant + version-1 header fields of the packet at the start of `buf`.
+/// Parse the invariant + version-specific header fields of the packet at the start of `buf`.
 /// `short_dcid_len` is the length of our locally issued connection IDs.
 pub fn parse_header(buf: &[u8], short_dcid_len: usize) -> Result<Header<'_>, Malformed> {
     let mut r = Reader::new(buf);
@@ -105,7 +146,7 @@ pub fn parse_header(buf: &[u8], short_dcid_len: usize) -> Result<Header<'_>, Mal
             len: buf.len(),
         });
     }
-    if version != VERSION_1 {
+    let Some(wire_version) = Version::from_wire(version) else {
         return Ok(Header {
             form: HeaderForm::UnsupportedVersion { version },
             dcid,
@@ -114,11 +155,16 @@ pub fn parse_header(buf: &[u8], short_dcid_len: usize) -> Result<Header<'_>, Mal
             pn_offset: 0,
             len: buf.len(),
         });
-    }
+    };
     if dcid_len > MAX_CID_LEN || scid_len > MAX_CID_LEN || first & FIXED_BIT == 0 {
         return Err(Malformed);
     }
-    let ty = match (first >> LONG_TYPE_SHIFT) & LONG_TYPE_MASK {
+    let bits = (first >> LONG_TYPE_SHIFT) & LONG_TYPE_MASK;
+    let v1_bits = match wire_version {
+        Version::V1 => bits,
+        Version::V2 => (bits + 3) & LONG_TYPE_MASK,
+    };
+    let ty = match v1_bits {
         INITIAL_TYPE => LongType::Initial,
         ZERO_RTT_TYPE => LongType::ZeroRtt,
         HANDSHAKE_TYPE => LongType::Handshake,
@@ -235,6 +281,46 @@ pub fn pn_len(pn: u64, largest_acked: Option<u64>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_header_types_both_versions() {
+        for (version, types) in [
+            (
+                Version::V1,
+                [
+                    LongType::Initial,
+                    LongType::ZeroRtt,
+                    LongType::Handshake,
+                    LongType::Retry,
+                ],
+            ),
+            (
+                Version::V2,
+                [
+                    LongType::Retry,
+                    LongType::Initial,
+                    LongType::ZeroRtt,
+                    LongType::Handshake,
+                ],
+            ),
+        ] {
+            for (bits, ty) in types.into_iter().enumerate() {
+                let mut pkt = [0u8; 24];
+                pkt[0] = 0xc0 | ((bits as u8) << LONG_TYPE_SHIFT);
+                pkt[1..5].copy_from_slice(&version.wire().to_be_bytes());
+                // Empty CIDs and token, zero length (only parsing is tested).
+                let header = parse_header(&pkt, 8).unwrap();
+                assert_eq!(
+                    header.form,
+                    HeaderForm::Long {
+                        ty,
+                        version: version.wire()
+                    }
+                );
+                assert_eq!(version.long_type(ty), bits as u8);
+            }
+        }
+    }
 
     #[test]
     fn pn_decode_rfc_example() {

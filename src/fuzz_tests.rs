@@ -9,6 +9,7 @@
 //!       cargo test --release --lib fuzz_tests -- --nocapture
 extern crate std;
 use super::*;
+use crate::packet::VERSION_1;
 use crate::{Identity, PeerAuth};
 use std::boxed::Box;
 use std::vec::Vec;

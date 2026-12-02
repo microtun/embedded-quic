@@ -1,5 +1,6 @@
 //! Endpoint configuration.
 
+use crate::packet::Version;
 use p256::ecdsa::SigningKey;
 
 /// A P-256 key pair used as a raw public key (RFC 7250) identity.
@@ -25,6 +26,9 @@ pub enum PeerAuth<'a> {
 
 /// Connection configuration. Usually lives in a `static`.
 pub struct Config<'a> {
+    /// Client: initial QUIC wire version (v1 by default). Servers ignore this
+    /// setting and select the version from the incoming Initial packet.
+    pub version: Version,
     /// ALPN protocols in preference order. At least one is required.
     pub alpn: &'a [&'a [u8]],
     /// Client: optional ASCII DNS hostname (1..=253 bytes, labels of 1..=63
@@ -62,6 +66,7 @@ pub struct Config<'a> {
 impl<'a> Config<'a> {
     pub const fn new(alpn: &'a [&'a [u8]]) -> Self {
         Self {
+            version: Version::V1,
             alpn,
             server_name: None,
             identity: None,
@@ -101,6 +106,11 @@ pub(crate) fn valid_server_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_version_is_v1() {
+        assert_eq!(Config::new(&[]).version, Version::V1);
+    }
 
     #[test]
     fn sni_hostname_validation() {

@@ -4,13 +4,13 @@ use crate::codec::{BufferFull, Reader, Writer};
 use crate::config::{Config, PeerAuth};
 use crate::crypto::{self, DirectionalKeys, HeaderKey, PacketKey, Secret, TAG_LEN};
 use crate::frame::{self, AckFrame, Frame};
-use crate::packet::{self, HeaderForm, LongType, MIN_INITIAL_SIZE, VERSION_1};
+use crate::packet::{self, HeaderForm, LongType, MIN_INITIAL_SIZE, Version};
 use crate::recovery::{self, DataRange, MAX_DATAGRAM, NewReno, Rtt, SentPacket, ctrl};
 use crate::stream::{Chunk, CryptoRecv, RecvBuf, RecvError, SendBuf, StreamId};
 use crate::tls::{HandshakeSink, Level, Tls};
 use crate::transport_params::{
     DEFAULT_ACK_DELAY_EXPONENT, DEFAULT_MAX_ACK_DELAY_MS, MAX_UDP_PAYLOAD_SIZE,
-    MIN_ACTIVE_CID_LIMIT, TransportParams,
+    MIN_ACTIVE_CID_LIMIT, TransportParams, VersionInformation,
 };
 use crate::types::*;
 #[cfg(feature = "alloc")]
@@ -266,6 +266,7 @@ struct LevelKeys {
 }
 
 struct AppKeys {
+    version: Version,
     rx_secret: Secret,
     tx_secret: Secret,
     rx: PacketKey,
@@ -294,13 +295,14 @@ impl Drop for AppKeys {
 }
 
 impl AppKeys {
-    fn new(rx_secret: Secret, tx_secret: Secret) -> Self {
-        let rx = DirectionalKeys::from_secret(&rx_secret);
-        let tx = DirectionalKeys::from_secret(&tx_secret);
-        let mut next_rx_secret = crypto::next_secret(&rx_secret);
-        let next_rx = PacketKey::from_secret(&next_rx_secret);
+    fn new(version: Version, rx_secret: Secret, tx_secret: Secret) -> Self {
+        let rx = DirectionalKeys::from_secret_for_version(version, &rx_secret);
+        let tx = DirectionalKeys::from_secret_for_version(version, &tx_secret);
+        let mut next_rx_secret = crypto::next_secret_for_version(version, &rx_secret);
+        let next_rx = PacketKey::from_secret_for_version(version, &next_rx_secret);
         next_rx_secret.zeroize();
         Self {
+            version,
             rx_secret,
             tx_secret,
             rx: rx.packet,
@@ -335,26 +337,26 @@ impl AppKeys {
     }
 
     fn rotate_rx(&mut self, now: Instant, pn: u64, keep_prev_us: u64) {
-        let mut next_secret = crypto::next_secret(&self.rx_secret);
+        let mut next_secret = crypto::next_secret_for_version(self.version, &self.rx_secret);
         let old = core::mem::replace(&mut self.rx, self.next_rx.clone());
         self.prev_rx = Some(old);
         self.prev_until = now.add_us(keep_prev_us);
         self.rx_secret.zeroize();
         self.rx_secret = next_secret;
         next_secret.zeroize();
-        let mut following = crypto::next_secret(&self.rx_secret);
-        self.next_rx = PacketKey::from_secret(&following);
+        let mut following = crypto::next_secret_for_version(self.version, &self.rx_secret);
+        self.next_rx = PacketKey::from_secret_for_version(self.version, &following);
         following.zeroize();
         self.rx_phase = !self.rx_phase;
         self.rx_phase_first_pn = pn;
     }
 
     fn rotate_tx(&mut self) {
-        let mut next = crypto::next_secret(&self.tx_secret);
+        let mut next = crypto::next_secret_for_version(self.version, &self.tx_secret);
         self.tx_secret.zeroize();
         self.tx_secret = next;
         next.zeroize();
-        self.tx = PacketKey::from_secret(&self.tx_secret);
+        self.tx = PacketKey::from_secret_for_version(self.version, &self.tx_secret);
         self.tx_phase = !self.tx_phase;
         self.tx_phase_first_pn = None;
         self.tx_phase_acked = false;
@@ -541,6 +543,7 @@ pub struct Connection<
     const M: usize = 256,
 > {
     cfg: Option<&'a Config<'a>>,
+    version: Version,
     state: State,
     is_client: bool,
     tls: Tls,
@@ -680,6 +683,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const M: usize>
         );
         Self {
             cfg: None,
+            version: Version::V1,
             state: State::Idle,
             is_client: false,
             tls: Tls::EMPTY,
@@ -957,6 +961,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const M: usize>
         p.disable_active_migration = self.is_client || !self.cfg().allow_active_migration;
         p.active_connection_id_limit = MIN_ACTIVE_CID_LIMIT;
         p.initial_scid = Some(self.scid);
+        p.version_information = Some(VersionInformation::local(self.version, self.is_client));
         #[cfg(not(feature = "alloc"))]
         self.local_tp
             .resize(LOCAL_TP_CAPACITY, 0)
@@ -970,11 +975,11 @@ impl<'a, const S: usize, const B: usize, const P: usize, const M: usize>
     }
 
     fn install_initial_keys(&mut self, dcid: &[u8]) {
-        let (mut c, mut s) = crypto::initial_secrets(dcid);
+        let (mut c, mut s) = crypto::initial_secrets_for_version(self.version, dcid);
         let (mut rx, mut tx) = if self.is_client { (s, c) } else { (c, s) };
         self.keys[INITIAL] = Some(LevelKeys {
-            rx: DirectionalKeys::from_secret(&rx),
-            tx: DirectionalKeys::from_secret(&tx),
+            rx: DirectionalKeys::from_secret_for_version(self.version, &rx),
+            tx: DirectionalKeys::from_secret_for_version(self.version, &tx),
         });
         c.zeroize();
         s.zeroize();
@@ -982,8 +987,9 @@ impl<'a, const S: usize, const B: usize, const P: usize, const M: usize>
         tx.zeroize();
     }
 
-    /// Start a client connection. `rng` must fill buffers with
-    /// cryptographically secure random bytes.
+    /// Start a client connection using `cfg.version`. `rng` must fill buffers
+    /// with cryptographically secure random bytes. No automatic version
+    /// fallback or mid-handshake switching is performed.
     pub fn connect(
         &mut self,
         cfg: &'a Config<'a>,
@@ -991,6 +997,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const M: usize>
         mut rng: impl FnMut(&mut [u8]),
     ) -> Result<(), Error> {
         self.reinit(cfg, true, now)?;
+        self.version = cfg.version;
         let mut r = [0u8; 32 + 32 + 2 * LOCAL_CID_LEN];
         rng(&mut r);
         self.scid = ConnectionId::new(&r[64..64 + LOCAL_CID_LEN]).unwrap();
@@ -1071,26 +1078,28 @@ impl<'a, const S: usize, const B: usize, const P: usize, const M: usize>
         retried_from: Option<ConnectionId>,
         mut rng: impl FnMut(&mut [u8]),
     ) -> Result<(), Error> {
-        let (dcid, scid) = {
+        let (dcid, scid, version) = {
             let h =
                 packet::parse_header(datagram, LOCAL_CID_LEN).map_err(|_| Error::InvalidState)?;
-            if h.form
-                != (HeaderForm::Long {
-                    ty: LongType::Initial,
-                    version: VERSION_1,
-                })
-            {
+            let HeaderForm::Long {
+                ty: LongType::Initial,
+                version,
+            } = h.form
+            else {
                 return Err(Error::InvalidState);
-            }
+            };
+            let version = Version::from_wire(version).ok_or(Error::InvalidState)?;
             if datagram.len() < packet::MIN_INITIAL_SIZE || h.dcid.len() < MIN_INITIAL_DCID_LEN {
                 return Err(Error::InvalidState);
             }
             (
                 ConnectionId::new(h.dcid).unwrap(),
                 ConnectionId::new(h.scid).unwrap(),
+                version,
             )
         };
         self.reinit(cfg, false, now)?;
+        self.version = version;
         let mut r = [0u8; 64 + LOCAL_CID_LEN];
         rng(&mut r);
         self.scid = ConnectionId::new(&r[64..]).unwrap();
@@ -1137,6 +1146,11 @@ impl<'a, const S: usize, const B: usize, const P: usize, const M: usize>
 
     // ---------------------------------------------------------------------
     // Public queries
+
+    /// The selected wire version (v1 for a newly constructed idle connection).
+    pub fn version(&self) -> Version {
+        self.version
+    }
 
     pub fn is_established(&self) -> bool {
         self.state == State::Established
@@ -1417,6 +1431,9 @@ impl<'a, const S: usize, const B: usize, const P: usize, const M: usize>
                     self.on_version_negotiation(dcid, scid, &pkt[raw_off..])
                 }
                 HeaderForm::UnsupportedVersion { .. } => Err(PacketError::Drop),
+                HeaderForm::Long { version, .. } if version != self.version.wire() => {
+                    Err(PacketError::Drop)
+                }
                 HeaderForm::Long {
                     ty: LongType::Retry,
                     ..
@@ -1471,7 +1488,10 @@ impl<'a, const S: usize, const B: usize, const P: usize, const M: usize>
         {
             return Err(PacketError::Drop);
         }
-        if list.chunks(4).any(|v| v == VERSION_1.to_be_bytes()) {
+        if list
+            .chunks(4)
+            .any(|v| v == self.version.wire().to_be_bytes())
+        {
             return Err(PacketError::Drop);
         }
         self.state = State::Closed;
@@ -1504,7 +1524,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const M: usize>
         if token.is_empty() || token.len() > MAX_TOKEN {
             return Err(PacketError::Drop);
         }
-        match crypto::retry_tag(self.odcid.as_slice(), body) {
+        match crypto::retry_tag_for_version(self.version, self.odcid.as_slice(), body) {
             Some(t) if crypto::ct_eq(&t, &pkt[pkt.len() - TAG_LEN..]) => {}
             _ => return Err(PacketError::Drop),
         }
@@ -2313,16 +2333,21 @@ impl<'a, const S: usize, const B: usize, const P: usize, const M: usize>
     fn after_tls(&mut self, now: Instant) -> Result<(), TransportError> {
         if let Some((mut rx, mut tx)) = self.tls.take_handshake_secrets() {
             self.keys[HANDSHAKE] = Some(LevelKeys {
-                rx: DirectionalKeys::from_secret(&rx),
-                tx: DirectionalKeys::from_secret(&tx),
+                rx: DirectionalKeys::from_secret_for_version(self.version, &rx),
+                tx: DirectionalKeys::from_secret_for_version(self.version, &tx),
             });
             rx.zeroize();
             tx.zeroize();
         }
         if let Some((mut rx, mut tx)) = self.tls.take_1rtt_secrets() {
-            self.app = Some(AppKeys::new(rx, tx));
+            self.app = Some(AppKeys::new(self.version, rx, tx));
             rx.zeroize();
             tx.zeroize();
+        }
+        // Validate the chosen version as soon as the peer's parameters arrive,
+        // before reporting the handshake complete. No compatible switch is offered.
+        if let Some(p) = self.tls.peer_params() {
+            self.validate_peer_version(p.version_information)?;
         }
         if self.tls.is_complete() && self.state == State::Handshake {
             self.apply_peer_params()?;
@@ -2335,6 +2360,21 @@ impl<'a, const S: usize, const B: usize, const P: usize, const M: usize>
             let _ = now;
         }
         Ok(())
+    }
+
+    fn validate_peer_version(
+        &self,
+        info: Option<VersionInformation>,
+    ) -> Result<(), TransportError> {
+        match info {
+            Some(v) if v.chosen == self.version.wire() => Ok(()),
+            // Legacy v1 endpoints need not implement RFC 9368.
+            None if self.version == Version::V1 => Ok(()),
+            _ => Err(TransportError::new(
+                code::VERSION_NEGOTIATION_ERROR,
+                "missing or mismatched version_information",
+            )),
+        }
     }
 
     fn apply_peer_params(&mut self) -> Result<(), TransportError> {
@@ -3362,15 +3402,15 @@ impl<'a, const S: usize, const B: usize, const P: usize, const M: usize>
                     Ok((w.len(), at))
                 } else {
                     let ty = if sp == INITIAL {
-                        packet::INITIAL_TYPE
+                        LongType::Initial
                     } else {
-                        packet::HANDSHAKE_TYPE
+                        LongType::Handshake
                     };
                     w.u8(packet::LONG_HEADER_BIT
                         | packet::FIXED_BIT
-                        | ty << packet::LONG_TYPE_SHIFT
+                        | self.version.long_type(ty) << packet::LONG_TYPE_SHIFT
                         | (pnl as u8 - 1))?;
-                    w.u32(VERSION_1)?;
+                    w.u32(self.version.wire())?;
                     w.u8(self.dcid.len() as u8)?;
                     w.bytes(self.dcid.as_slice())?;
                     w.u8(self.scid.len() as u8)?;
@@ -4111,11 +4151,32 @@ mod hardening_tests {
         c.address_validated = true;
         c.peer_validated_us = true;
         c.handshake_confirmed = true;
-        c.app = Some(AppKeys::new([1; 32], [2; 32]));
+        c.app = Some(AppKeys::new(Version::V1, [1; 32], [2; 32]));
         c.tls.set_complete_for_test(false);
         c.cc = NewReno::new();
         c.rtt = Rtt::new(1000);
         c
+    }
+
+    #[test]
+    fn chosen_version_validation() {
+        let mut c = Connection::<1, 64>::new();
+        assert!(c.validate_peer_version(None).is_ok()); // legacy v1
+        c.version = Version::V2;
+        assert!(
+            c.validate_peer_version(Some(VersionInformation::local(Version::V2, false)))
+                .is_ok()
+        );
+        assert_eq!(
+            c.validate_peer_version(Some(VersionInformation::local(Version::V1, false)))
+                .unwrap_err()
+                .code,
+            code::VERSION_NEGOTIATION_ERROR
+        );
+        assert_eq!(
+            c.validate_peer_version(None).unwrap_err().code,
+            code::VERSION_NEGOTIATION_ERROR
+        );
     }
 
     #[test]

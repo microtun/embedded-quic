@@ -116,6 +116,8 @@ pub mod code {
     pub const KEY_UPDATE_ERROR: u64 = 0xe;
     pub const AEAD_LIMIT_REACHED: u64 = 0xf;
     pub const NO_VIABLE_PATH: u64 = 0x10;
+    /// RFC 9368 §10.2.
+    pub const VERSION_NEGOTIATION_ERROR: u64 = 0x11;
     /// TLS alerts are carried as `CRYPTO_ERROR + alert`.
     pub const CRYPTO_ERROR: u64 = 0x100;
 }

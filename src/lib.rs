@@ -30,6 +30,7 @@ pub use connection::{CloseReason, Connection, Event, Stats};
 #[cfg(feature = "alloc")]
 pub use endpoint::HeapStore;
 pub use endpoint::{ArrayStore, ConnHandle, Endpoint, Handled, RetryTokens};
+pub use packet::Version;
 pub use stream::StreamId;
 pub use types::*;
 

@@ -66,7 +66,7 @@ production traffic.
 
 ## Supported
 
-- **Transport (RFC 9000, RFC 9002).** Bidirectional and unidirectional streams, stream and connection flow control, ACK-based loss recovery, probe timeouts (PTO), and NewReno congestion control.
+- **Transport (RFC 9000, RFC 9002, RFC 9369).** Bidirectional and unidirectional streams, stream and connection flow control, ACK-based loss recovery, probe timeouts (PTO), and NewReno congestion control.
 - **Paths.** NAT rebinding and client-initiated migration with path validation. Optional stateless Retry costs one round trip and validates the client address before reserving a server connection slot.
 - **TLS 1.3 (RFC 8446, RFC 9001).** `TLS_AES_128_GCM_SHA256`, P-256 ECDHE, and QUIC key updates. The default `curve25519` feature also enables X25519. ALPN is required. Client SNI is optional.
 - **Authentication (RFC 7250).** P-256 raw public keys with `ecdsa_secp256r1_sha256`. Provision pins as 65-byte uncompressed SEC1 points. Servers can pin client keys for mutual authentication.

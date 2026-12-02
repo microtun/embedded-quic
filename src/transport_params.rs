@@ -1,7 +1,7 @@
 //! QUIC transport parameters (RFC 9000 §18).
 
 use crate::codec::{BufferFull, Reader, Writer, varint_len};
-use crate::packet::MIN_INITIAL_SIZE;
+use crate::packet::{MIN_INITIAL_SIZE, VERSION_1, VERSION_2, Version};
 use crate::types::{ConnectionId, MAX_STREAMS_LIMIT, RESET_TOKEN_LEN, TransportError, code};
 
 // Defaults and validity bounds for transport parameters (RFC 9000 §18.2).
@@ -32,6 +32,28 @@ mod id {
     pub const ACTIVE_CONNECTION_ID_LIMIT: u64 = 0x0e;
     pub const INITIAL_SCID: u64 = 0x0f;
     pub const RETRY_SCID: u64 = 0x10;
+    pub const VERSION_INFORMATION: u64 = 0x11; // RFC 9368 §10.1
+}
+
+/// RFC 9368 version information. Only the locally supported available versions
+/// are retained; unknown versions are parsed and validated without allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VersionInformation {
+    pub chosen: u32,
+    pub available_v1: bool,
+    pub available_v2: bool,
+}
+
+impl VersionInformation {
+    pub(crate) fn local(version: Version, is_client: bool) -> Self {
+        // A singleton client offer explicitly disables compatible switching.
+        // The server advertises both fully deployed versions.
+        Self {
+            chosen: version.wire(),
+            available_v1: !is_client || version == Version::V1,
+            available_v2: !is_client || version == Version::V2,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +76,7 @@ pub struct TransportParams {
     pub active_connection_id_limit: u64,
     pub initial_scid: Option<ConnectionId>,
     pub retry_scid: Option<ConnectionId>,
+    pub version_information: Option<VersionInformation>,
 }
 
 impl TransportParams {
@@ -75,6 +98,7 @@ impl TransportParams {
         active_connection_id_limit: MIN_ACTIVE_CID_LIMIT,
         initial_scid: None,
         retry_scid: None,
+        version_information: None,
     };
 
     pub fn encode(&self, w: &mut Writer) -> Result<(), BufferFull> {
@@ -146,6 +170,17 @@ impl TransportParams {
         if let Some(c) = &self.retry_scid {
             bytes(w, id::RETRY_SCID, c.as_slice())?;
         }
+        if let Some(v) = self.version_information {
+            w.varint(id::VERSION_INFORMATION)?;
+            w.varint(4 + 4 * (u64::from(v.available_v1) + u64::from(v.available_v2)))?;
+            w.u32(v.chosen)?;
+            if v.available_v1 {
+                w.u32(VERSION_1)?;
+            }
+            if v.available_v2 {
+                w.u32(VERSION_2)?;
+            }
+        }
         Ok(())
     }
 
@@ -160,7 +195,7 @@ impl TransportParams {
             let pid = r.varint().map_err(|_| err("truncated id"))?;
             let len = r.varint_usize().map_err(|_| err("invalid len"))?;
             let val = r.bytes(len).map_err(|_| err("truncated value"))?;
-            if pid <= id::RETRY_SCID {
+            if pid <= id::VERSION_INFORMATION {
                 if seen & (1 << pid) != 0 {
                     return Err(err("duplicate parameter"));
                 }
@@ -246,6 +281,35 @@ impl TransportParams {
                 }
                 id::INITIAL_SCID => p.initial_scid = Some(cid()?),
                 id::RETRY_SCID => p.retry_scid = Some(cid()?),
+                id::VERSION_INFORMATION => {
+                    if len < 4 || !len.is_multiple_of(4) {
+                        return Err(err("bad version_information length"));
+                    }
+                    let mut versions = Reader::new(val);
+                    let chosen = versions.u32().map_err(|_| err("missing chosen version"))?;
+                    if chosen == 0 {
+                        return Err(err("zero chosen version"));
+                    }
+                    let mut info = VersionInformation {
+                        chosen,
+                        available_v1: false,
+                        available_v2: false,
+                    };
+                    let mut contains_chosen = false;
+                    while !versions.is_empty() {
+                        let v = versions.u32().map_err(|_| err("bad available version"))?;
+                        if v == 0 {
+                            return Err(err("zero available version"));
+                        }
+                        contains_chosen |= v == chosen;
+                        info.available_v1 |= v == VERSION_1;
+                        info.available_v2 |= v == VERSION_2;
+                    }
+                    if !from_server && !contains_chosen {
+                        return Err(err("chosen version missing from client offer"));
+                    }
+                    p.version_information = Some(info);
+                }
                 _ => {} // unknown / GREASE: ignore
             }
         }
@@ -262,6 +326,47 @@ impl TransportParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_information_validation() {
+        for version in [Version::V1, Version::V2] {
+            for is_client in [true, false] {
+                let mut p = TransportParams::DEFAULT;
+                p.initial_scid = ConnectionId::new(&[1; 8]);
+                if !is_client {
+                    p.original_dcid = ConnectionId::new(&[2; 8]);
+                }
+                p.version_information = Some(VersionInformation::local(version, is_client));
+                let mut buf = [0; 128];
+                let mut w = Writer::new(&mut buf);
+                p.encode(&mut w).unwrap();
+                let n = w.len();
+                assert_eq!(TransportParams::decode(&buf[..n], !is_client).unwrap(), p);
+            }
+        }
+        // initial_scid followed by malformed version_information values.
+        let base = [0x0f, 0x00];
+        for bad in [
+            &[0x11, 0x03, 0, 0, 1][..],                        // too short
+            &[0x11, 0x05, 0, 0, 0, 1, 0],                      // unaligned
+            &[0x11, 0x08, 0, 0, 0, 0, 0, 0, 0, 1],             // zero chosen
+            &[0x11, 0x08, 0, 0, 0, 1, 0, 0, 0, 0],             // zero available
+            &[0x11, 0x08, 0, 0, 0, 1, 0x6b, 0x33, 0x43, 0xcf], // missing chosen
+            &[
+                0x11, 0x08, 0, 0, 0, 1, 0, 0, 0, 1, 0x11, 0x08, 0, 0, 0, 1, 0, 0, 0, 1,
+            ], // duplicate
+        ] {
+            let mut buf = [0; 32];
+            buf[..2].copy_from_slice(&base);
+            buf[2..2 + bad.len()].copy_from_slice(bad);
+            assert_eq!(
+                TransportParams::decode(&buf[..2 + bad.len()], false)
+                    .unwrap_err()
+                    .code,
+                code::TRANSPORT_PARAMETER_ERROR
+            );
+        }
+    }
 
     #[test]
     fn roundtrip() {

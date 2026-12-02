@@ -3,6 +3,7 @@
 //! Only raw key material (44 bytes per direction) is stored; AES key schedules
 //! are expanded on use to keep per-connection RAM small.
 
+use crate::packet::Version;
 use crate::types::MAX_CID_LEN;
 use aes::Aes128;
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
@@ -30,6 +31,20 @@ const RETRY_NONCE_V1: [u8; 12] = [
     0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
 ];
 
+// RFC 9369 §3.3.1 and §3.3.3.
+const INITIAL_SALT_V2: [u8; 20] = [
+    0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb,
+    0xf9, 0xbd, 0x2e, 0xd9,
+];
+
+const RETRY_KEY_V2: [u8; 16] = [
+    0x8f, 0xb4, 0xb0, 0x1b, 0x56, 0xac, 0x48, 0xe2, 0x60, 0xfb, 0xcb, 0xce, 0xad, 0x7c, 0xcc, 0x92,
+];
+
+const RETRY_NONCE_V2: [u8; 12] = [
+    0xd8, 0x69, 0x69, 0xbc, 0x2d, 0x7c, 0x6d, 0x99, 0x90, 0xef, 0xb0, 0x4a,
+];
+
 pub type Secret = [u8; 32];
 
 /// HKDF-Expand-Label from TLS 1.3 (RFC 8446 §7.1), SHA-256.
@@ -49,9 +64,18 @@ pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> Secret {
     s
 }
 
-/// Derive (client, server) Initial secrets from the client's first DCID.
+/// Derive v1 (client, server) Initial secrets from the client's first DCID.
 pub fn initial_secrets(dcid: &[u8]) -> (Secret, Secret) {
-    let mut initial = hkdf_extract(&INITIAL_SALT_V1, dcid);
+    initial_secrets_for_version(Version::V1, dcid)
+}
+
+/// Derive Initial secrets using the selected QUIC version's salt.
+pub fn initial_secrets_for_version(version: Version, dcid: &[u8]) -> (Secret, Secret) {
+    let salt = match version {
+        Version::V1 => &INITIAL_SALT_V1,
+        Version::V2 => &INITIAL_SALT_V2,
+    };
+    let mut initial = hkdf_extract(salt, dcid);
     let mut c = [0u8; 32];
     let mut s = [0u8; 32];
     hkdf_expand_label(&initial, b"client in", &[], &mut c);
@@ -60,10 +84,19 @@ pub fn initial_secrets(dcid: &[u8]) -> (Secret, Secret) {
     (c, s)
 }
 
-/// Next-generation 1-RTT secret for key updates (RFC 9001 §6).
+/// Next-generation v1 1-RTT secret for key updates (RFC 9001 §6).
 pub fn next_secret(s: &Secret) -> Secret {
+    next_secret_for_version(Version::V1, s)
+}
+
+/// Derive the next 1-RTT secret for the selected version.
+pub fn next_secret_for_version(version: Version, s: &Secret) -> Secret {
     let mut n = [0u8; 32];
-    hkdf_expand_label(s, b"quic ku", &[], &mut n);
+    let label: &[u8] = match version {
+        Version::V1 => b"quic ku",
+        Version::V2 => b"quicv2 ku",
+    };
+    hkdf_expand_label(s, label, &[], &mut n);
     n
 }
 
@@ -99,10 +132,22 @@ impl PacketKey {
     }
 
     pub fn from_secret(s: &Secret) -> Self {
+        Self::from_secret_for_version(Version::V1, s)
+    }
+
+    pub fn from_secret_for_version(version: Version, s: &Secret) -> Self {
         let mut key = [0u8; 16];
         let mut iv = [0u8; 12];
-        hkdf_expand_label(s, b"quic key", &[], &mut key);
-        hkdf_expand_label(s, b"quic iv", &[], &mut iv);
+        let label: &[u8] = match version {
+            Version::V1 => b"quic key",
+            Version::V2 => b"quicv2 key",
+        };
+        hkdf_expand_label(s, label, &[], &mut key);
+        let label: &[u8] = match version {
+            Version::V1 => b"quic iv",
+            Version::V2 => b"quicv2 iv",
+        };
+        hkdf_expand_label(s, label, &[], &mut iv);
         Self { key, iv }
     }
 
@@ -147,8 +192,16 @@ impl HeaderKey {
     }
 
     pub fn from_secret(s: &Secret) -> Self {
+        Self::from_secret_for_version(Version::V1, s)
+    }
+
+    pub fn from_secret_for_version(version: Version, s: &Secret) -> Self {
         let mut hp = [0u8; 16];
-        hkdf_expand_label(s, b"quic hp", &[], &mut hp);
+        let label: &[u8] = match version {
+            Version::V1 => b"quic hp",
+            Version::V2 => b"quicv2 hp",
+        };
+        hkdf_expand_label(s, label, &[], &mut hp);
         Self(hp)
     }
     /// First five bytes of the encrypted sample: first-byte mask plus up to four PN bytes.
@@ -172,9 +225,13 @@ pub struct DirectionalKeys {
 
 impl DirectionalKeys {
     pub fn from_secret(s: &Secret) -> Self {
+        Self::from_secret_for_version(Version::V1, s)
+    }
+
+    pub fn from_secret_for_version(version: Version, s: &Secret) -> Self {
         Self {
-            packet: PacketKey::from_secret(s),
-            header: HeaderKey::from_secret(s),
+            packet: PacketKey::from_secret_for_version(version, s),
+            header: HeaderKey::from_secret_for_version(version, s),
         }
     }
 }
@@ -182,10 +239,19 @@ impl DirectionalKeys {
 /// Largest Retry packet (without its tag) that [`retry_tag`] accepts.
 pub const MAX_RETRY_BODY: usize = 512;
 
-/// Compute the Retry integrity tag (RFC 9001 §5.8) over `odcid` + `retry_without_tag`.
+/// Compute the v1 Retry integrity tag (RFC 9001 §5.8) over `odcid` + `retry_without_tag`.
 /// Returns `None` if `odcid` exceeds 20 bytes or the packet exceeds
 /// [`MAX_RETRY_BODY`]; callers must treat that as "no valid tag".
 pub fn retry_tag(odcid: &[u8], retry_without_tag: &[u8]) -> Option<[u8; TAG_LEN]> {
+    retry_tag_for_version(Version::V1, odcid, retry_without_tag)
+}
+
+/// Compute Retry integrity using the selected QUIC version.
+pub fn retry_tag_for_version(
+    version: Version,
+    odcid: &[u8],
+    retry_without_tag: &[u8],
+) -> Option<[u8; TAG_LEN]> {
     // aes-gcm needs contiguous AAD = len(odcid) || odcid || retry packet, so
     // use a bounded stack buffer.
     let mut aad = [0u8; 1 + MAX_CID_LEN + MAX_RETRY_BODY];
@@ -196,13 +262,13 @@ pub fn retry_tag(odcid: &[u8], retry_without_tag: &[u8]) -> Option<[u8; TAG_LEN]
     aad[0] = odcid.len() as u8;
     aad[1..1 + odcid.len()].copy_from_slice(odcid);
     aad[1 + odcid.len()..total].copy_from_slice(retry_without_tag);
-    let c = Aes128Gcm::new(&Array(RETRY_KEY_V1));
+    let (key, nonce) = match version {
+        Version::V1 => (RETRY_KEY_V1, RETRY_NONCE_V1),
+        Version::V2 => (RETRY_KEY_V2, RETRY_NONCE_V2),
+    };
+    let c = Aes128Gcm::new(&Array(key));
     let tag = c
-        .encrypt_inout_detached(
-            &Nonce::from(RETRY_NONCE_V1),
-            &aad[..total],
-            (&mut [][..]).into(),
-        )
+        .encrypt_inout_detached(&Nonce::from(nonce), &aad[..total], (&mut [][..]).into())
         .expect("empty payload");
     Some(tag.into())
 }
@@ -221,6 +287,88 @@ mod tests {
 
     fn h(s: &str) -> Vec<u8> {
         hex::decode(s.replace(char::is_whitespace, "")).unwrap()
+    }
+
+    #[test]
+    fn rfc9369_initial_keys() {
+        let (c, s) = initial_secrets_for_version(Version::V2, &h("8394c8f03e515708"));
+        assert_eq!(
+            c.to_vec(),
+            h("14ec9d6eb9fd7af83bf5a668bc17a7e283766aade7ecd0891f70f9ff7f4bf47b")
+        );
+        assert_eq!(
+            s.to_vec(),
+            h("0263db1782731bf4588e7e4d93b7463907cb8cd8200b5da55a8bd488eafc37c1")
+        );
+        let ck = DirectionalKeys::from_secret_for_version(Version::V2, &c);
+        assert_eq!(
+            ck.packet.key.to_vec(),
+            h("8b1a0bc121284290a29e0971b5cd045d")
+        );
+        assert_eq!(ck.packet.iv.to_vec(), h("91f73e2351d8fa91660e909f"));
+        assert_eq!(ck.header.0.to_vec(), h("45b95e15235d6f45a6b19cbcb0294ba9"));
+        let sk = DirectionalKeys::from_secret_for_version(Version::V2, &s);
+        assert_eq!(
+            sk.packet.key.to_vec(),
+            h("82db637861d55e1d011f19ea71d5d2a7")
+        );
+        assert_eq!(sk.packet.iv.to_vec(), h("dd13c276499c0249d3310652"));
+        assert_eq!(sk.header.0.to_vec(), h("edf6d05c83121201b436e16877593c3a"));
+    }
+
+    #[test]
+    fn rfc9369_server_initial_packet() {
+        use crate::packet::{self, HeaderForm, LongType, VERSION_2};
+        let (_, secret) = initial_secrets_for_version(Version::V2, &h("8394c8f03e515708"));
+        let keys = DirectionalKeys::from_secret_for_version(Version::V2, &secret);
+        let mut pkt = h(
+            "dc6b3343cf0008f067a5502a4262b5004075d92faaf16f05d8a4398c47089698
+            baeea26b91eb761d9b89237bbf87263017915358230035f7fd3945d88965cf17
+            f9af6e16886c61bfc703106fbaf3cb4cfa52382dd16a393e42757507698075b2
+            c984c707f0a0812d8cd5a6881eaf21ceda98f4bd23f6fe1a3e2c43edd9ce7ca8
+            4bed8521e2e140",
+        );
+        let header = packet::parse_header(&pkt, 8).unwrap();
+        assert_eq!(
+            header.form,
+            HeaderForm::Long {
+                ty: LongType::Initial,
+                version: VERSION_2
+            }
+        );
+        let off = header.pn_offset;
+        let (_, pn, pn_len) = packet::unprotect_header(&mut pkt, off, &keys.header).unwrap();
+        assert_eq!((pn, pn_len), (1, 2));
+        let (header, protected) = pkt.split_at_mut(off + pn_len);
+        let (payload, tag) = protected.split_at_mut(protected.len() - TAG_LEN);
+        keys.packet.open(pn as u64, header, payload, tag).unwrap();
+        assert_eq!(
+            &*payload,
+            h(
+                "02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf739
+            88cfc79825df566dc5430b9a045a1200130100002e00330024001d00209d3c94
+            0d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00020304"
+            )
+            .as_slice()
+        );
+    }
+
+    #[test]
+    fn rfc9369_retry_and_key_update() {
+        let pkt = h("cf6b3343cf0008f067a5502a4262b5746f6b656ec8646ce8bfe33952d955543665dcc7b6");
+        let body = &pkt[..pkt.len() - TAG_LEN];
+        let dcid = h("8394c8f03e515708");
+        let tag = retry_tag_for_version(Version::V2, &dcid, body).unwrap();
+        assert_eq!(tag.as_slice(), &pkt[pkt.len() - TAG_LEN..]);
+        assert_ne!(retry_tag(&dcid, body).unwrap(), tag);
+        // Appendix A.5 uses ChaCha20 for packets, but the SHA-256 KU is identical.
+        let secret: Secret = h("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            next_secret_for_version(Version::V2, &secret).to_vec(),
+            h("c69374c49e3d2a9466fa689e49d476db5d0dfbc87d32ceeaa6343fd0ae4c7d88")
+        );
     }
 
     #[test]

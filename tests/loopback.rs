@@ -10,12 +10,25 @@ fn configs(
     [u8; 65],
     [u8; 65],
 ) {
+    configs_for_version(mutual, Version::V1)
+}
+
+fn configs_for_version(
+    mutual: bool,
+    version: Version,
+) -> (
+    &'static Config<'static>,
+    &'static Config<'static>,
+    [u8; 65],
+    [u8; 65],
+) {
     let sid = identity();
     let cid = identity();
     let spk = leak([sid.public_key()]);
     let cpk = leak([cid.public_key()]);
     let alpn: &'static [&'static [u8]] = leak([b"test".as_slice()]);
     let mut c = Config::new(alpn);
+    c.version = version;
     c.peer_auth = PeerAuth::Pinned(spk);
     c.server_name = Some("example.com");
     if mutual {
@@ -161,6 +174,18 @@ fn stream_transfer() {
 }
 
 #[test]
+fn v2_handshake_and_stream_transfer() {
+    let (c, s, spk, cpk) = configs_for_version(true, Version::V2);
+    assert_eq!(s.version, Version::V1);
+    let mut p = Pair::new(c, s);
+    transfer(&mut p, 50_000);
+    assert_eq!(p.client.version(), Version::V2);
+    assert_eq!(p.server.version(), Version::V2);
+    assert_eq!(p.client.peer_public_key(), Some(&spk));
+    assert_eq!(p.server.peer_public_key(), Some(&cpk));
+}
+
+#[test]
 fn stream_transfer_with_loss() {
     let (c, s, _, _) = configs(true);
     let mut p = Pair::new(c, s);
@@ -209,7 +234,16 @@ fn handshake_with_heavy_early_loss() {
 
 #[test]
 fn key_update() {
-    let (c, s, _, _) = configs(false);
+    key_update_for_version(Version::V1);
+}
+
+#[test]
+fn v2_key_update() {
+    key_update_for_version(Version::V2);
+}
+
+fn key_update_for_version(version: Version) {
+    let (c, s, _, _) = configs_for_version(false, version);
     let mut p = Pair::new(c, s);
     p.run_until(2000, |p| p.client.is_handshake_confirmed());
     // need an acked packet in the current phase first

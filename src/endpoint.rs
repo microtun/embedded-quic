@@ -6,7 +6,7 @@
 use crate::config::Config;
 use crate::connection::{Connection, Event};
 use crate::crypto;
-use crate::packet::{self, HeaderForm, LongType, MIN_INITIAL_SIZE, VERSION_1};
+use crate::packet::{self, HeaderForm, LongType, MIN_INITIAL_SIZE, VERSION_1, VERSION_2, Version};
 use crate::transport_params::MAX_UDP_PAYLOAD_SIZE;
 use crate::types::{
     ConnectionId, Instant, LOCAL_CID_LEN, MAX_CID_LEN, MIN_INITIAL_DCID_LEN, PathId,
@@ -19,13 +19,13 @@ use zeroize::Zeroize;
 /// Routing-relevant facts about a received datagram (its first packet).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
-    /// QUIC v1 Initial: may create a new connection if no existing one matches `dcid`.
+    /// QUIC Initial: may create a new connection if no existing one matches `dcid`.
     /// `acceptable` is true if it meets the size/CID-length rules for a new connection.
     Initial {
         dcid: ConnectionId,
         acceptable: bool,
     },
-    /// Any other QUIC v1 packet for connection `dcid`.
+    /// Any other supported QUIC packet for connection `dcid`.
     Existing { dcid: ConnectionId },
     /// A long header with an unsupported version; answer with
     /// [`write_version_negotiation`] if `respond` is true.
@@ -57,7 +57,7 @@ pub fn peek(datagram: &[u8]) -> Route {
 }
 
 /// Write a Version Negotiation packet answering `datagram` (RFC 9000 §17.2.1),
-/// advertising QUIC v1. Returns the length, or `None` if `datagram` is not a
+/// advertising QUIC v1 and v2. Returns the length, or `None` if `datagram` is not a
 /// long-header packet or `out` is too small.
 pub fn write_version_negotiation(datagram: &[u8], out: &mut [u8]) -> Option<usize> {
     // Invariant prefix: first byte, four-byte version, two CID lengths (§17.2.1).
@@ -68,8 +68,8 @@ pub fn write_version_negotiation(datagram: &[u8], out: &mut [u8]) -> Option<usiz
     let dcid = datagram.get(6..6 + dl)?;
     let sl = *datagram.get(6 + dl)? as usize;
     let scid = datagram.get(7 + dl..7 + dl + sl)?;
-    // Two four-byte versions follow the swapped connection IDs.
-    let n = 1 + 4 + 1 + sl + 1 + dl + 8;
+    // Three four-byte versions follow the swapped connection IDs.
+    let n = 1 + 4 + 1 + sl + 1 + dl + 12;
     if out.len() < n {
         return None;
     }
@@ -83,8 +83,9 @@ pub fn write_version_negotiation(datagram: &[u8], out: &mut [u8]) -> Option<usiz
     out[7 + sl..7 + sl + dl].copy_from_slice(dcid);
     let at = 7 + sl + dl;
     out[at..at + 4].copy_from_slice(&VERSION_1.to_be_bytes());
+    out[at + 4..at + 8].copy_from_slice(&VERSION_2.to_be_bytes());
     // a reserved "greasing" version (RFC 9000 §15) so clients don't ossify
-    out[at + 4..at + 8].copy_from_slice(&0x1a2a_3a4au32.to_be_bytes());
+    out[at + 8..at + 12].copy_from_slice(&0x1a2a_3a4au32.to_be_bytes());
     Some(n)
 }
 
@@ -97,7 +98,7 @@ pub fn write_version_negotiation(datagram: &[u8], out: &mut [u8]) -> Option<usiz
 /// spend server CPU nor fill slots. The cost is one extra round trip.
 ///
 /// Tokens are `marker || issued_at || odcid` authenticated with
-/// HMAC-SHA256 over the client address and the Retry's Source Connection ID.
+/// HMAC-SHA256 over the client address, QUIC version and Retry Source Connection ID.
 /// Use a fresh random key at every boot (from the TRNG); tokens then never
 /// outlive a restart.
 pub struct RetryTokens {
@@ -158,10 +159,17 @@ impl RetryTokens {
         self
     }
 
-    fn mac<A: Hash>(&self, from: &A, retry_scid: &[u8], body: &[u8]) -> [u8; TOKEN_MAC_LEN] {
+    fn mac<A: Hash>(
+        &self,
+        version: u32,
+        from: &A,
+        retry_scid: &[u8],
+        body: &[u8],
+    ) -> [u8; TOKEN_MAC_LEN] {
         let mut h =
             MacHasher(<Hmac<Sha256> as KeyInit>::new_from_slice(&self.key).expect("hmac key"));
         h.0.update(b"mquic retry token v1");
+        h.0.update(&version.to_be_bytes());
         h.0.update(&[body.len() as u8]);
         h.0.update(body);
         h.0.update(&[retry_scid.len() as u8]);
@@ -175,7 +183,7 @@ impl RetryTokens {
 
     /// Write a Retry packet answering the client Initial `datagram` from
     /// `from`, with `retry_scid` (random) as its Source Connection ID.
-    /// Returns its length, or `None` if `datagram` is not a v1 Initial or
+    /// Returns its length, or `None` if `datagram` is not a supported Initial or
     /// `out` is shorter than [`MAX_RETRY_PACKET_LEN`].
     pub fn write_retry<A: Hash>(
         &self,
@@ -186,15 +194,15 @@ impl RetryTokens {
         out: &mut [u8],
     ) -> Option<usize> {
         let h = packet::parse_header(datagram, LOCAL_CID_LEN).ok()?;
-        if !matches!(
-            h.form,
-            HeaderForm::Long {
-                ty: LongType::Initial,
-                version: VERSION_1
-            }
-        ) || h.dcid == retry_scid
-            || out.len() < MAX_RETRY_PACKET_LEN
-        {
+        let HeaderForm::Long {
+            ty: LongType::Initial,
+            version,
+        } = h.form
+        else {
+            return None;
+        };
+        let wire_version = Version::from_wire(version)?;
+        if h.dcid == retry_scid || out.len() < MAX_RETRY_PACKET_LEN {
             return None;
         }
         let mut body = [0u8; MAX_RETRY_TOKEN_LEN - TOKEN_MAC_LEN];
@@ -203,7 +211,7 @@ impl RetryTokens {
         body[9] = h.dcid.len() as u8;
         body[TOKEN_PREFIX_LEN..TOKEN_PREFIX_LEN + h.dcid.len()].copy_from_slice(h.dcid);
         let body = &body[..TOKEN_PREFIX_LEN + h.dcid.len()];
-        let mac = self.mac(from, retry_scid, body);
+        let mac = self.mac(version, from, retry_scid, body);
 
         let mut n = 0;
         let mut put = |b: &[u8]| {
@@ -213,15 +221,15 @@ impl RetryTokens {
         // Long-header form, fixed bit, Retry type, zero unused low bits (§17.2.5).
         put(&[packet::LONG_HEADER_BIT
             | packet::FIXED_BIT
-            | (packet::RETRY_TYPE << packet::LONG_TYPE_SHIFT)]);
-        put(&VERSION_1.to_be_bytes());
+            | (wire_version.long_type(LongType::Retry) << packet::LONG_TYPE_SHIFT)]);
+        put(&version.to_be_bytes());
         put(&[h.scid.len() as u8]);
         put(h.scid);
         put(&[LOCAL_CID_LEN as u8]);
         put(retry_scid);
         put(body);
         put(&mac);
-        let tag = crypto::retry_tag(h.dcid, &out[..n])?;
+        let tag = crypto::retry_tag_for_version(wire_version, h.dcid, &out[..n])?;
         out[n..n + crypto::TAG_LEN].copy_from_slice(&tag);
         Some(n + crypto::TAG_LEN)
     }
@@ -229,6 +237,13 @@ impl RetryTokens {
     /// Check the token of the client Initial `datagram` from `from`.
     pub fn validate<A: Hash>(&self, now: Instant, from: &A, datagram: &[u8]) -> TokenCheck {
         let Ok(h) = packet::parse_header(datagram, LOCAL_CID_LEN) else {
+            return TokenCheck::Invalid;
+        };
+        let HeaderForm::Long {
+            ty: LongType::Initial,
+            version,
+        } = h.form
+        else {
             return TokenCheck::Invalid;
         };
         let t = h.token;
@@ -242,7 +257,7 @@ impl RetryTokens {
             return TokenCheck::Absent;
         }
         let (body, mac) = t.split_at(TOKEN_PREFIX_LEN + ol);
-        if !crypto::ct_eq(&self.mac(from, h.dcid, body), mac) {
+        if !crypto::ct_eq(&self.mac(version, from, h.dcid, body), mac) {
             return TokenCheck::Invalid;
         }
         let issued = u64::from_be_bytes(body[1..9].try_into().unwrap());
@@ -545,7 +560,7 @@ where
 
     /// Route a received datagram. `reply` receives a Version Negotiation or
     /// Retry packet when needed (give it at least [`MAX_RETRY_PACKET_LEN`]
-    /// bytes; Version Negotiation needs at most 525).
+    /// bytes; Version Negotiation needs at most 529).
     pub fn handle_datagram(
         &mut self,
         now: Instant,
@@ -769,6 +784,8 @@ mod tests {
         assert_eq!(h.form, HeaderForm::VersionNegotiation);
         assert_eq!(h.dcid, &[2; 4]);
         assert_eq!(h.scid, &[1; 8]);
+        assert_eq!(&out[n - 12..n - 8], &VERSION_1.to_be_bytes());
+        assert_eq!(&out[n - 8..n - 4], &VERSION_2.to_be_bytes());
     }
 }
 
@@ -905,7 +922,7 @@ mod admission_tests {
         assert!(ep.connection(new).is_some());
     }
 
-    fn retry_setup() -> (&'static Config<'static>, &'static Config<'static>) {
+    fn retry_setup(version: Version) -> (&'static Config<'static>, &'static Config<'static>) {
         static ALPN: [&[u8]; 1] = [b"test"];
         extern crate std;
         let identity = std::boxed::Box::leak(std::boxed::Box::new(
@@ -914,6 +931,7 @@ mod admission_tests {
         let mut s = Config::new(&ALPN);
         s.identity = Some(identity);
         let mut c = Config::new(&ALPN);
+        c.version = version;
         c.peer_auth = PeerAuth::Pinned(std::boxed::Box::leak(std::boxed::Box::new([
             identity.public_key()
         ])));
@@ -935,8 +953,17 @@ mod admission_tests {
 
     #[test]
     fn retry_round_trip_then_handshake() {
+        retry_round_trip(Version::V1);
+    }
+
+    #[test]
+    fn v2_retry_round_trip_then_handshake() {
+        retry_round_trip(Version::V2);
+    }
+
+    fn retry_round_trip(version: Version) {
         extern crate std;
-        let (cc, sc) = retry_setup();
+        let (cc, sc) = retry_setup(version);
         let mut client = std::boxed::Box::new(Connection::<1, 64>::new());
         client.connect(cc, Instant(0), counter_rng()).unwrap();
         let mut ep = Endpoint::new(sc, ArrayStore::<u8, 1, 1, 64>::new());
@@ -944,12 +971,30 @@ mod admission_tests {
         let mut buf = [0u8; 1500];
         let mut reply = [0u8; MAX_RETRY_PACKET_LEN];
         let n = client.poll_transmit(Instant(0), &mut buf).unwrap();
+        let odcid = ConnectionId::new(packet::parse_header(&buf[..n], LOCAL_CID_LEN).unwrap().dcid)
+            .unwrap();
         let Handled::Reply(r) =
             ep.handle_datagram(Instant(0), 1, &mut buf[..n], &mut reply, counter_rng())
         else {
             panic!("expected a Retry")
         };
         assert_eq!(ep.handles().count(), 0, "no state before the token returns");
+        // Even a Retry with a valid integrity tag must be ignored when its
+        // version differs from the original Initial.
+        let wrong_version = match version {
+            Version::V1 => Version::V2,
+            Version::V2 => Version::V1,
+        };
+        let mut wrong = reply;
+        wrong[0] = (wrong[0] & !0x30)
+            | (wrong_version.long_type(LongType::Retry) << packet::LONG_TYPE_SHIFT);
+        wrong[1..5].copy_from_slice(&wrong_version.wire().to_be_bytes());
+        let tag_at = r - crypto::TAG_LEN;
+        let tag = crypto::retry_tag_for_version(wrong_version, odcid.as_slice(), &wrong[..tag_at])
+            .unwrap();
+        wrong[tag_at..r].copy_from_slice(&tag);
+        client.handle_datagram(Instant(1), &mut wrong[..r]);
+        assert!(client.poll_transmit(Instant(1), &mut buf).is_none());
         client.handle_datagram(Instant(1), &mut reply[..r]);
         let mut now = Instant(1);
         let mut accepted = None;
@@ -969,7 +1014,7 @@ mod admission_tests {
                 break;
             }
         }
-        assert!(accepted.is_some());
+        assert_eq!(ep.connection(accepted.unwrap()).unwrap().version(), version);
         assert!(
             client.is_handshake_confirmed(),
             "client verified retry_source_connection_id"
@@ -978,7 +1023,7 @@ mod admission_tests {
 
     #[test]
     fn retry_token_rejections() {
-        let (cc, sc) = retry_setup();
+        let (cc, sc) = retry_setup(Version::V1);
         let rt = RetryTokens::new([9; 32]);
         let mut client = Connection::<1, 64>::new();
         client.connect(cc, Instant(0), counter_rng()).unwrap();
@@ -1001,6 +1046,15 @@ mod admission_tests {
         assert_eq!(
             rt.validate(Instant(2), &1u8, d),
             TokenCheck::Valid(ConnectionId::new(odcid).unwrap())
+        );
+        // Re-label the Initial as v2 without changing its token. The token
+        // must fail even though its CID and address are unchanged.
+        let mut switched = second;
+        switched[0] = (switched[0] & !0x30) | 0x10;
+        switched[1..5].copy_from_slice(&VERSION_2.to_be_bytes());
+        assert_eq!(
+            rt.validate(Instant(2), &1u8, &switched[..n]),
+            TokenCheck::Invalid
         );
         // Another address, another key, or too late.
         assert_eq!(rt.validate(Instant(2), &2u8, d), TokenCheck::Invalid);
