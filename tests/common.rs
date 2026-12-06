@@ -6,14 +6,70 @@ pub fn rng(b: &mut [u8]) {
     rand::thread_rng().fill_bytes(b)
 }
 
-pub fn identity() -> &'static Identity {
+/// Identity key types this build supports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyKind {
+    #[cfg(feature = "ecdsa-p256")]
+    P256,
+    #[cfg(feature = "ecdsa-p384")]
+    P384,
+    #[cfg(feature = "ed25519")]
+    Ed25519,
+    #[cfg(feature = "ml-dsa-44")]
+    MlDsa44,
+    #[cfg(feature = "ml-dsa-65")]
+    MlDsa65,
+    #[cfg(feature = "ml-dsa-87")]
+    MlDsa87,
+}
+
+pub const KEY_KINDS: &[KeyKind] = &[
+    #[cfg(feature = "ecdsa-p256")]
+    KeyKind::P256,
+    #[cfg(feature = "ecdsa-p384")]
+    KeyKind::P384,
+    #[cfg(feature = "ed25519")]
+    KeyKind::Ed25519,
+    #[cfg(feature = "ml-dsa-44")]
+    KeyKind::MlDsa44,
+    #[cfg(feature = "ml-dsa-65")]
+    KeyKind::MlDsa65,
+    #[cfg(feature = "ml-dsa-87")]
+    KeyKind::MlDsa87,
+];
+
+/// A random identity of the given type, from random secret material (the first 32 bytes for 32-byte keys).
+pub fn identity_with_secret(kind: KeyKind) -> (&'static Identity, [u8; 48]) {
     loop {
-        let mut k = [0u8; 32];
+        let mut k = [0u8; 48];
         rng(&mut k);
-        if let Some(id) = Identity::from_secret_bytes(&k) {
-            return Box::leak(Box::new(id));
+        let id = match kind {
+            #[cfg(feature = "ecdsa-p256")]
+            KeyKind::P256 => Identity::from_p256_secret(k[..32].try_into().unwrap()),
+            #[cfg(feature = "ecdsa-p384")]
+            KeyKind::P384 => Identity::from_p384_secret(&k),
+            #[cfg(feature = "ed25519")]
+            KeyKind::Ed25519 => Some(Identity::from_ed25519_secret(k[..32].try_into().unwrap())),
+            #[cfg(feature = "ml-dsa-44")]
+            KeyKind::MlDsa44 => Some(Identity::from_ml_dsa_44_seed(k[..32].try_into().unwrap())),
+            #[cfg(feature = "ml-dsa-65")]
+            KeyKind::MlDsa65 => Some(Identity::from_ml_dsa_65_seed(k[..32].try_into().unwrap())),
+            #[cfg(feature = "ml-dsa-87")]
+            KeyKind::MlDsa87 => Some(Identity::from_ml_dsa_87_seed(k[..32].try_into().unwrap())),
+        };
+        if let Some(id) = id {
+            return (Box::leak(Box::new(id)), k);
         }
     }
+}
+
+pub fn identity_of(kind: KeyKind) -> &'static Identity {
+    identity_with_secret(kind).0
+}
+
+/// A random identity of the build's first key type (P-256 when enabled).
+pub fn identity() -> &'static Identity {
+    identity_of(KEY_KINDS[0])
 }
 
 pub fn leak<T>(t: T) -> &'static T {

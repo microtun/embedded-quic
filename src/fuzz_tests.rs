@@ -83,13 +83,32 @@ fn leak<T>(t: T) -> &'static T {
     Box::leak(Box::new(t))
 }
 
+// A random identity of a random enabled algorithm.
 fn ident() -> &'static Identity {
+    let mut k = [0u8; 49];
+    rng(&mut k);
+    let constructors: &[fn(&[u8; 48]) -> Option<Identity>] = &[
+        #[cfg(feature = "ml-dsa-87")]
+        |s| Some(Identity::from_ml_dsa_87_seed(s[..32].try_into().unwrap())),
+        #[cfg(feature = "ml-dsa-65")]
+        |s| Some(Identity::from_ml_dsa_65_seed(s[..32].try_into().unwrap())),
+        #[cfg(feature = "ml-dsa-44")]
+        |s| Some(Identity::from_ml_dsa_44_seed(s[..32].try_into().unwrap())),
+        #[cfg(feature = "ed25519")]
+        |s| Some(Identity::from_ed25519_secret(s[..32].try_into().unwrap())),
+        #[cfg(feature = "ecdsa-p256")]
+        |s| Identity::from_p256_secret(s[..32].try_into().unwrap()),
+        #[cfg(feature = "ecdsa-p384")]
+        Identity::from_p384_secret,
+    ];
+    let constructor = constructors[usize::from(k[0]) % constructors.len()];
+    let mut secret: [u8; 48] = k[1..].try_into().unwrap();
     loop {
-        let mut k = [0u8; 32];
-        rng(&mut k);
-        if let Some(id) = Identity::from_secret_bytes(&k) {
+        if let Some(id) = constructor(&secret) {
             return leak(id);
         }
+        // ECDSA scalars can exceptionally be out of range.
+        rng(&mut secret);
     }
 }
 
@@ -97,7 +116,7 @@ fn cfgs() -> (&'static Config<'static>, &'static Config<'static>) {
     let sid = ident();
     let alpn: &'static [&'static [u8]] = leak([b"t".as_slice()]);
     let mut c = Config::new(alpn);
-    c.peer_auth = PeerAuth::Pinned(leak([sid.public_key()]));
+    c.peer_auth = PeerAuth::Pinned(leak([sid.spki_sha256()]));
     let mut s = Config::new(alpn);
     s.identity = Some(sid);
     s.max_remote_bidi_streams = 2;
@@ -115,7 +134,7 @@ fn handshake() -> (Box<C>, Box<C>, Instant) {
     c.connect(cc, now, rng).unwrap();
     let mut buf = [0u8; 1500];
     let mut accepted = false;
-    for _ in 0..200 {
+    for _ in 0..2000 {
         while let Some(n) = c.poll_transmit(now, &mut buf) {
             let mut d = buf[..n].to_vec();
             if !accepted {
@@ -329,6 +348,30 @@ fn fuzz_authenticated_frames() {
     std::eprintln!("fatal reasons: {fatal_codes:#?}");
 }
 
+/// Deliver the client's complete first flight, including paced Initials.
+fn accept_first_flight(
+    s: &mut C,
+    sc: &'static Config<'static>,
+    mut now: Instant,
+    c: &mut C,
+) -> Instant {
+    let mut buf = [0u8; 1500];
+    let n = c.poll_transmit(now, &mut buf).unwrap();
+    s.accept(sc, now, &mut buf[..n], rng).unwrap();
+    loop {
+        while let Some(n) = c.poll_transmit(now, &mut buf) {
+            s.handle_datagram(now, &mut buf[..n]);
+        }
+        let Some(next) = c.initial_pacing_for_test() else {
+            break;
+        };
+        assert!(next > now);
+        now = next;
+        c.handle_timeout(now);
+    }
+    now
+}
+
 fn crypto_bytes(c: &C, level: usize) -> Vec<u8> {
     let b = &c.crypto_send[level];
     let n = b.written() as usize;
@@ -370,12 +413,8 @@ fn fuzz_tls_messages() {
             if fresh.accept(sc, now, &mut b2, rng).is_ok() {
                 // restart the server TLS state machine and feed the mutated CH
                 let mut sec = [0u8; 32];
-                loop {
-                    rng(&mut sec);
-                    if p256::SecretKey::from_slice(&sec).is_ok() {
-                        break;
-                    }
-                }
+                rng(&mut sec);
+                assert!(valid_scalar(&mut sec, &mut rng));
                 fresh.tls.start_server([3; 32], sec);
                 fresh.crypto_rx.reset(0);
                 fresh.crypto_rx_off = [0; 3];
@@ -389,10 +428,8 @@ fn fuzz_tls_messages() {
             //    exchange first so the ECDHE shares match, then flip bits).
             let mut cl = Box::new(C::new());
             cl.connect(cc, now, rng).unwrap();
-            let mut b3 = [0u8; 1500];
-            let n3 = cl.poll_transmit(now, &mut b3).unwrap();
             let mut sv = Box::new(C::new());
-            sv.accept(sc, now, &mut b3[..n3].to_vec(), rng).unwrap();
+            let now = accept_first_flight(&mut sv, sc, now, &mut cl);
             let sh2 = crypto_bytes(&sv, INITIAL);
             let mut fl = crypto_bytes(&sv, HANDSHAKE);
             if cl.on_crypto(now, INITIAL, 0, &sh2).is_err() {
@@ -528,9 +565,8 @@ fn small_initial_after_accept_is_dropped() {
     let mut c = Box::new(C::new());
     c.connect(cc, now, rng).unwrap();
     let mut buf = [0u8; 1500];
-    let n = c.poll_transmit(now, &mut buf).unwrap();
     let mut s = Box::new(C::new());
-    s.accept(sc, now, &mut buf[..n].to_vec(), rng).unwrap();
+    let now = accept_first_flight(&mut s, sc, now, &mut c);
     // Deliver the server's Initial so the client owes an Initial ACK.
     while let Some(m) = s.poll_transmit(now, &mut buf) {
         c.handle_datagram(now, &mut buf[..m].to_vec());
@@ -593,9 +629,8 @@ fn server_close_before_client_has_handshake_keys_is_readable() {
     let mut c = Box::new(C::new());
     c.connect(cc, now, rng).unwrap();
     let mut buf = [0u8; 1500];
-    let n = c.poll_transmit(now, &mut buf).unwrap();
     let mut s = Box::new(C::new());
-    s.accept(sc, now, &mut buf[..n].to_vec(), rng).unwrap();
+    let now = accept_first_flight(&mut s, sc, now, &mut c);
     assert!(s.tx_ready(HANDSHAKE), "server holds Handshake keys");
     // The server's first flight is lost; the server then fails.
     while s.poll_transmit(now, &mut buf).is_some() {}

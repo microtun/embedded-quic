@@ -2,30 +2,27 @@ mod common;
 use common::*;
 use embedded_quic::*;
 
-fn configs(
-    mutual: bool,
-) -> (
+type Configs = (
     &'static Config<'static>,
     &'static Config<'static>,
-    [u8; 65],
-    [u8; 65],
-) {
+    [u8; 32],
+    [u8; 32],
+);
+
+fn configs(mutual: bool) -> Configs {
     configs_for_version(mutual, Version::V1)
 }
 
-fn configs_for_version(
-    mutual: bool,
-    version: Version,
-) -> (
-    &'static Config<'static>,
-    &'static Config<'static>,
-    [u8; 65],
-    [u8; 65],
-) {
-    let sid = identity();
-    let cid = identity();
-    let spk = leak([sid.public_key()]);
-    let cpk = leak([cid.public_key()]);
+fn configs_for_version(mutual: bool, version: Version) -> Configs {
+    configs_with(mutual, version, KEY_KINDS[0], KEY_KINDS[0])
+}
+
+/// Returns (client, server, server SPKI hash, client SPKI hash).
+fn configs_with(mutual: bool, version: Version, server: KeyKind, client: KeyKind) -> Configs {
+    let sid = identity_of(server);
+    let cid = identity_of(client);
+    let spk = leak([sid.spki_sha256()]);
+    let cpk = leak([cid.spki_sha256()]);
     let alpn: &'static [&'static [u8]] = leak([b"test".as_slice()]);
     let mut c = Config::new(alpn);
     c.version = version;
@@ -39,7 +36,7 @@ fn configs_for_version(
     if mutual {
         s.peer_auth = PeerAuth::Pinned(cpk);
     }
-    (leak(c), leak(s), sid.public_key(), cid.public_key())
+    (leak(c), leak(s), sid.spki_sha256(), cid.spki_sha256())
 }
 
 fn drain<const S: usize, const B: usize, const P: usize, const M: usize>(
@@ -59,8 +56,8 @@ fn handshake_server_auth() {
     p.run_until(2000, |p| {
         p.client.is_handshake_confirmed() && p.server.is_established()
     });
-    assert_eq!(p.client.peer_public_key(), Some(&spk));
-    assert_eq!(p.server.peer_public_key(), None);
+    assert_eq!(p.client.peer_spki_sha256(), Some(&spk));
+    assert_eq!(p.server.peer_spki_sha256(), None);
     assert_eq!(p.client.alpn(), b"test");
     assert!(drain(&mut p.client).contains(&Event::Connected));
     assert!(drain(&mut p.server).contains(&Event::Connected));
@@ -73,14 +70,137 @@ fn handshake_mutual_auth() {
     p.run_until(2000, |p| {
         p.client.is_handshake_confirmed() && p.server.is_established()
     });
-    assert_eq!(p.client.peer_public_key(), Some(&spk));
-    assert_eq!(p.server.peer_public_key(), Some(&cpk));
+    assert_eq!(p.client.peer_spki_sha256(), Some(&spk));
+    assert_eq!(p.server.peer_spki_sha256(), Some(&cpk));
+}
+
+/// Every pairing of enabled key types, in both roles.
+#[test]
+fn handshake_mutual_auth_all_key_type_pairs() {
+    for &server in KEY_KINDS {
+        for &client in KEY_KINDS {
+            let (c, s, spk, cpk) = configs_with(true, Version::V1, server, client);
+            let mut p = Pair::new(c, s);
+            p.run_until(2000, |p| {
+                p.client.is_handshake_confirmed() && p.server.is_established()
+            });
+            assert_eq!(
+                p.client.peer_spki_sha256(),
+                Some(&spk),
+                "{server:?}/{client:?}"
+            );
+            assert_eq!(
+                p.server.peer_spki_sha256(),
+                Some(&cpk),
+                "{server:?}/{client:?}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "ml-dsa-44")]
+#[test]
+fn ml_dsa_44_handshake_with_loss() {
+    for version in [Version::V1, Version::V2] {
+        let (c, s, spk, cpk) = configs_with(true, version, KeyKind::MlDsa44, KeyKind::MlDsa44);
+        let mut p = Pair::new(c, s);
+        let mut server_packets = 0;
+        p.drop = Box::new(move |from_client, _| {
+            if !from_client {
+                server_packets += 1;
+                return server_packets == 2;
+            }
+            false
+        });
+        p.run_until(60_000, |p| {
+            p.client.is_handshake_confirmed() && p.server.is_established()
+        });
+        assert_eq!(p.client.peer_spki_sha256(), Some(&spk));
+        assert_eq!(p.server.peer_spki_sha256(), Some(&cpk));
+    }
+}
+
+#[cfg(feature = "ml-dsa-65")]
+#[test]
+fn ml_dsa_65_handshake_with_loss() {
+    for version in [Version::V1, Version::V2] {
+        let (c, s, spk, cpk) = configs_with(true, version, KeyKind::MlDsa65, KeyKind::MlDsa65);
+        let mut p = Pair::new(c, s);
+        let mut server_packets = 0;
+        p.drop = Box::new(move |from_client, _| {
+            if !from_client {
+                server_packets += 1;
+                return server_packets == 2;
+            }
+            false
+        });
+        p.run_until(60_000, |p| {
+            p.client.is_handshake_confirmed() && p.server.is_established()
+        });
+        assert_eq!(p.client.peer_spki_sha256(), Some(&spk));
+        assert_eq!(p.server.peer_spki_sha256(), Some(&cpk));
+    }
+}
+
+#[cfg(feature = "ml-dsa-87")]
+#[test]
+fn ml_dsa_87_handshake_with_loss() {
+    for version in [Version::V1, Version::V2] {
+        let (c, s, spk, cpk) = configs_with(true, version, KeyKind::MlDsa87, KeyKind::MlDsa87);
+        let mut p = Pair::new(c, s);
+        let mut server_packets = 0;
+        p.drop = Box::new(move |from_client, _| {
+            if !from_client {
+                server_packets += 1;
+                return server_packets == 2;
+            }
+            false
+        });
+        p.run_until(60_000, |p| {
+            p.client.is_handshake_confirmed() && p.server.is_established()
+        });
+        assert_eq!(p.client.peer_spki_sha256(), Some(&spk));
+        assert_eq!(p.server.peer_spki_sha256(), Some(&cpk));
+    }
+}
+
+#[cfg(feature = "ml-dsa-44")]
+#[test]
+fn ml_dsa_44_wrong_pin_rejected() {
+    let (c, s, _, _) = configs_with(false, Version::V1, KeyKind::MlDsa44, KeyKind::MlDsa44);
+    let mut bad = Config::new(c.alpn);
+    bad.peer_auth = PeerAuth::Pinned(leak([[0; 32]]));
+    let mut p = Pair::new(leak(bad), s);
+    p.run_until(5000, |p| p.client.close_reason().is_some());
+    assert!(matches!(p.client.close_reason(), Some(CloseReason::LocalError(e)) if e.code == 0x12a));
+}
+
+#[cfg(feature = "ml-dsa-65")]
+#[test]
+fn ml_dsa_65_wrong_pin_rejected() {
+    let (c, s, _, _) = configs_with(false, Version::V1, KeyKind::MlDsa65, KeyKind::MlDsa65);
+    let mut bad = Config::new(c.alpn);
+    bad.peer_auth = PeerAuth::Pinned(leak([[0; 32]]));
+    let mut p = Pair::new(leak(bad), s);
+    p.run_until(5000, |p| p.client.close_reason().is_some());
+    assert!(matches!(p.client.close_reason(), Some(CloseReason::LocalError(e)) if e.code == 0x12a));
+}
+
+#[cfg(feature = "ml-dsa-87")]
+#[test]
+fn ml_dsa_87_wrong_pin_rejected() {
+    let (c, s, _, _) = configs_with(false, Version::V1, KeyKind::MlDsa87, KeyKind::MlDsa87);
+    let mut bad = Config::new(c.alpn);
+    bad.peer_auth = PeerAuth::Pinned(leak([[0; 32]]));
+    let mut p = Pair::new(leak(bad), s);
+    p.run_until(5000, |p| p.client.close_reason().is_some());
+    assert!(matches!(p.client.close_reason(), Some(CloseReason::LocalError(e)) if e.code == 0x12a));
 }
 
 #[test]
 fn wrong_pin_rejected() {
     let (_, s, _, _) = configs(false);
-    let other = leak([identity().public_key()]);
+    let other = leak([identity().spki_sha256()]);
     let alpn: &'static [&'static [u8]] = leak([b"test".as_slice()]);
     let mut c = Config::new(alpn);
     c.peer_auth = PeerAuth::Pinned(other);
@@ -181,8 +301,8 @@ fn v2_handshake_and_stream_transfer() {
     transfer(&mut p, 50_000);
     assert_eq!(p.client.version(), Version::V2);
     assert_eq!(p.server.version(), Version::V2);
-    assert_eq!(p.client.peer_public_key(), Some(&spk));
-    assert_eq!(p.server.peer_public_key(), Some(&cpk));
+    assert_eq!(p.client.peer_spki_sha256(), Some(&spk));
+    assert_eq!(p.server.peer_spki_sha256(), Some(&cpk));
 }
 
 #[test]
@@ -358,4 +478,20 @@ fn connection_size() {
         "size_of::<Connection<2, 1024>>() = {}",
         core::mem::size_of::<Connection<'static, 2, 1024>>()
     );
+}
+
+#[test]
+fn congestion_window_grows_only_when_used() {
+    // INITIAL_WINDOW for a 1200-byte datagram (RFC 9002 §7.2).
+    const INITIAL_WINDOW: u64 = 12_000;
+    // A 2 KiB stream send buffer keeps the sender far below the window.
+    let (c, s, _, _) = configs(false);
+    let mut p = Pair::new(c, s);
+    transfer(&mut p, 200_000);
+    assert_eq!(p.client.stats().cwnd, INITIAL_WINDOW);
+    // With a large send buffer the window itself is the limit and grows.
+    let (c, s, _, _) = configs(false);
+    let mut p = TunedPair::<4, 65536, 48, 8192>::new(c, s);
+    transfer(&mut p, 200_000);
+    assert!(p.client.stats().cwnd > 4 * INITIAL_WINDOW);
 }

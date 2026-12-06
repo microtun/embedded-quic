@@ -17,7 +17,7 @@ fn cfgs() -> (&'static Config<'static>, &'static Config<'static>) {
     let sid = identity();
     let alpn: &'static [&'static [u8]] = leak([b"t".as_slice()]);
     let mut c = Config::new(alpn);
-    c.peer_auth = PeerAuth::Pinned(leak([sid.public_key()]));
+    c.peer_auth = PeerAuth::Pinned(leak([sid.spki_sha256()]));
     let mut s = Config::new(alpn);
     s.identity = Some(sid);
     (leak(c), leak(s))

@@ -1,16 +1,9 @@
-//! Host demo: an embedded-quic client and server over localhost UDP, using
-//! fixed-size application buffers and stack-allocated connections.
+//! Localhost UDP echo demo using stack-allocated connections and fixed-size buffers.
 //!
 //!     cargo run --example echo
 //!
-//! To additionally enable X25519:
-//!     cargo run --features curve25519 --example echo
-//!
-//! Without `alloc`, the QUIC state and application buffers do not require a
-//! heap. This example also builds with `alloc` enabled, in which case some
-//! internal collections allocate. This host driver uses std for UDP, timing
-//! and logging; on an MCU, replace those and OsRng with your network stack,
-//! hardware timer, logger and TRNG.
+//! Defaults: X25519MLKEM768, ML-DSA-44 and ChaCha20-Poly1305.
+//! Measure handshake stack usage before deploying on an MCU.
 
 use embedded_quic::{Config, Connection, Event, Identity, Instant, PeerAuth};
 use rand::{RngCore, rngs::OsRng};
@@ -28,9 +21,45 @@ fn rng(buf: &mut [u8]) {
 
 fn identity() -> Identity {
     loop {
-        let mut k = [0u8; 32];
+        let mut k = [0u8; 48];
         rng(&mut k);
-        if let Some(id) = Identity::from_secret_bytes(&k) {
+        // Select the strongest enabled signature scheme for this demo.
+        #[cfg(feature = "ml-dsa-87")]
+        let id = Some(Identity::from_ml_dsa_87_seed(k[..32].try_into().unwrap()));
+        #[cfg(all(not(feature = "ml-dsa-87"), feature = "ml-dsa-65"))]
+        let id = Some(Identity::from_ml_dsa_65_seed(k[..32].try_into().unwrap()));
+        #[cfg(all(
+            not(any(feature = "ml-dsa-87", feature = "ml-dsa-65")),
+            feature = "ml-dsa-44"
+        ))]
+        let id = Some(Identity::from_ml_dsa_44_seed(k[..32].try_into().unwrap()));
+        #[cfg(all(
+            not(any(feature = "ml-dsa-87", feature = "ml-dsa-65", feature = "ml-dsa-44")),
+            feature = "ecdsa-p384"
+        ))]
+        let id = Identity::from_p384_secret(&k);
+        #[cfg(all(
+            not(any(
+                feature = "ml-dsa-87",
+                feature = "ml-dsa-65",
+                feature = "ml-dsa-44",
+                feature = "ecdsa-p384"
+            )),
+            feature = "ed25519"
+        ))]
+        let id = Some(Identity::from_ed25519_secret(k[..32].try_into().unwrap()));
+        #[cfg(all(
+            not(any(
+                feature = "ml-dsa-87",
+                feature = "ml-dsa-65",
+                feature = "ml-dsa-44",
+                feature = "ecdsa-p384",
+                feature = "ed25519"
+            )),
+            feature = "ecdsa-p256"
+        ))]
+        let id = Identity::from_p256_secret(k[..32].try_into().unwrap());
+        if let Some(id) = id {
             return id;
         }
     }
@@ -59,7 +88,7 @@ fn main() {
     // Keys: in a real deployment these come from flash / provisioning.
     // The configurations borrow these local values; no Box or leaked data.
     let server_id = identity();
-    let pinned = [server_id.public_key()];
+    let pinned = [server_id.spki_sha256()];
     let mut server_cfg = Config::new(&ALPN);
     server_cfg.identity = Some(&server_id);
     let mut client_cfg = Config::new(&ALPN);

@@ -2,7 +2,7 @@
 
 use crate::codec::{BufferFull, Reader, Writer};
 use crate::config::{Config, PeerAuth};
-use crate::crypto::{self, DirectionalKeys, HeaderKey, PacketKey, Secret, TAG_LEN};
+use crate::crypto::{self, DirectionalKeys, HeaderKey, PacketKey, TAG_LEN, TrafficSecret};
 use crate::frame::{self, AckFrame, Frame};
 use crate::packet::{self, HeaderForm, LongType, MIN_INITIAL_SIZE, Version};
 use crate::recovery::{self, DataRange, MAX_DATAGRAM, NewReno, Rtt, SentPacket, ctrl};
@@ -19,18 +19,52 @@ use alloc::{collections::VecDeque, vec::Vec};
 use heapless::{Deque, Vec};
 use zeroize::Zeroize;
 
-// Local outgoing CRYPTO buffer capacity (bytes).
-const CRYPTO_SEND: usize = 1024;
-/// RFC 9000 §7.5: at least 4096 bytes of out-of-order CRYPTO data must be buffered.
-const CRYPTO_RECV: usize = 4096;
+// CRYPTO send/receive capacity fits the largest enabled authentication flight
+// plus Initial messages. Preserve the existing small classical/ML-DSA-44 builds.
+const AUTH_CRYPTO_SEND: usize = if cfg!(feature = "ml-dsa-87") {
+    8 * 1024
+} else if cfg!(feature = "ml-dsa-65") {
+    6 * 1024
+} else if cfg!(feature = "ml-dsa-44") {
+    5 * 1024
+} else {
+    1024
+};
+const INITIAL_CRYPTO_SEND: usize = {
+    let client = crate::tls::CLIENT_HELLO_BUF;
+    let server = crate::tls::HELLO_RETRY_BUF + crate::tls::SERVER_HELLO_BUF;
+    let largest = if client > server { client } else { server };
+    largest.div_ceil(1024) * 1024
+};
+const CRYPTO_SEND: usize = if AUTH_CRYPTO_SEND > INITIAL_CRYPTO_SEND {
+    AUTH_CRYPTO_SEND
+} else {
+    INITIAL_CRYPTO_SEND
+};
+const _: () = assert!(CRYPTO_SEND >= crate::tls::AUTH_FLIGHT_BUF);
+const _: () = assert!(
+    CRYPTO_SEND >= crate::tls::CLIENT_HELLO_BUF
+        && CRYPTO_SEND >= crate::tls::HELLO_RETRY_BUF + crate::tls::SERVER_HELLO_BUF
+);
+// Even a single-group endpoint must be able to receive a peer's ClientHello
+// containing every supported group plus additional unsupported groups.
+const CRYPTO_RECV: usize = if CRYPTO_SEND > 8 * 1024 {
+    CRYPTO_SEND
+} else {
+    8 * 1024
+};
 // Reserve space for eight two-packet PTO rounds even when normal tracking is full.
 const PTO_RESERVE: usize = 16;
 #[cfg(test)]
 const MAX_SENT: usize = 48;
-// AES-128-GCM encrypted packets per key (RFC 9001 §6.6).
+// Conservative AES-GCM packet limit for every enabled suite (RFC 9001 §6.6).
 const AEAD_CONFIDENTIALITY_LIMIT: u64 = 1 << 23;
 // Failed packet authentications over the connection, across all keys (§6.6).
-const AEAD_INTEGRITY_LIMIT: u64 = 1 << 52;
+const AEAD_INTEGRITY_LIMIT: u64 = if cfg!(feature = "chacha20-poly1305") {
+    1 << 36
+} else {
+    1 << 52
+};
 // Local receive ACK-range tracking capacity.
 const ACK_RANGES: usize = 16;
 // Advertise the RFC 9000 §18.2 default ACK settings.
@@ -142,6 +176,9 @@ impl CandidatePath {
     }
 }
 
+// The ephemeral seed doubles as the P-256 ECDHE scalar, so it must be in
+// 1..n. The other groups derive their keys from it and accept any value.
+#[cfg(feature = "secp256r1")]
 fn valid_scalar(secret: &mut [u8; 32], rng: &mut impl FnMut(&mut [u8])) -> bool {
     // Local bound on scalar generation attempts with a possibly faulty RNG.
     for _ in 0..16 {
@@ -152,6 +189,11 @@ fn valid_scalar(secret: &mut [u8; 32], rng: &mut impl FnMut(&mut [u8])) -> bool 
     }
     secret.zeroize();
     false
+}
+
+#[cfg(not(feature = "secp256r1"))]
+fn valid_scalar(_: &mut [u8; 32], _: &mut impl FnMut(&mut [u8])) -> bool {
+    true
 }
 
 fn level_of(i: usize) -> Level {
@@ -269,8 +311,8 @@ struct LevelKeys {
 
 struct AppKeys {
     version: Version,
-    rx_secret: Secret,
-    tx_secret: Secret,
+    rx_secret: TrafficSecret,
+    tx_secret: TrafficSecret,
     rx: PacketKey,
     tx: PacketKey,
     rx_hp: HeaderKey,
@@ -300,11 +342,11 @@ impl Drop for AppKeys {
 }
 
 impl AppKeys {
-    fn new(version: Version, rx_secret: Secret, tx_secret: Secret) -> Self {
-        let rx = DirectionalKeys::from_secret_for_version(version, &rx_secret);
-        let tx = DirectionalKeys::from_secret_for_version(version, &tx_secret);
-        let mut next_rx_secret = crypto::next_secret_for_version(version, &rx_secret);
-        let next_rx = PacketKey::from_secret_for_version(version, &next_rx_secret);
+    fn new(version: Version, rx_secret: TrafficSecret, tx_secret: TrafficSecret) -> Self {
+        let rx = DirectionalKeys::from_traffic_secret(version, &rx_secret);
+        let tx = DirectionalKeys::from_traffic_secret(version, &tx_secret);
+        let mut next_rx_secret = rx_secret.next(version);
+        let next_rx = PacketKey::from_traffic_secret(version, &next_rx_secret);
         next_rx_secret.zeroize();
         Self {
             version,
@@ -344,15 +386,15 @@ impl AppKeys {
     }
 
     fn rotate_rx(&mut self, now: Instant, pn: u64, keep_prev_us: u64) {
-        let mut next_secret = crypto::next_secret_for_version(self.version, &self.rx_secret);
+        let mut next_secret = self.rx_secret.next(self.version);
         let old = core::mem::replace(&mut self.rx, self.next_rx.clone());
         self.prev_rx = Some(old);
         self.prev_until = now.add_us(keep_prev_us);
         self.rx_secret.zeroize();
         self.rx_secret = next_secret;
         next_secret.zeroize();
-        let mut following = crypto::next_secret_for_version(self.version, &self.rx_secret);
-        self.next_rx = PacketKey::from_secret_for_version(self.version, &following);
+        let mut following = self.rx_secret.next(self.version);
+        self.next_rx = PacketKey::from_traffic_secret(self.version, &following);
         following.zeroize();
         self.rx_phase = !self.rx_phase;
         self.rx_phase_first_pn = pn;
@@ -361,11 +403,11 @@ impl AppKeys {
     }
 
     fn rotate_tx(&mut self) {
-        let mut next = crypto::next_secret_for_version(self.version, &self.tx_secret);
+        let mut next = self.tx_secret.next(self.version);
         self.tx_secret.zeroize();
         self.tx_secret = next;
         next.zeroize();
-        self.tx = PacketKey::from_secret_for_version(self.version, &self.tx_secret);
+        self.tx = PacketKey::from_traffic_secret(self.version, &self.tx_secret);
         self.tx_phase = !self.tx_phase;
         self.tx_phase_first_pn = None;
         self.tx_phase_acked = false;
@@ -1205,12 +1247,13 @@ impl<'a, const S: usize, const B: usize, const P: usize, const M: usize>
     pub fn close_reason(&self) -> Option<CloseReason> {
         self.close_reason
     }
-    /// The peer's authenticated raw public key (65-byte SEC1), only after
-    /// successful TLS and transport-parameter validation. InsecureAcceptAnyServer
-    /// proves possession of a key but does not establish a trusted identity.
-    pub fn peer_public_key(&self) -> Option<&[u8; 65]> {
+    /// SHA-256 of the peer's authenticated DER SubjectPublicKeyInfo (the
+    /// value [`PeerAuth::Pinned`] lists), only after successful TLS and
+    /// transport-parameter validation. InsecureAcceptAnyServer proves
+    /// possession of a key but does not establish a trusted identity.
+    pub fn peer_spki_sha256(&self) -> Option<&[u8; 32]> {
         if self.handshake_deadline.is_none() {
-            self.tls.peer_key()
+            self.tls.peer_spki_sha256()
         } else {
             None
         }
@@ -1561,6 +1604,20 @@ impl<'a, const S: usize, const B: usize, const P: usize, const M: usize>
         } else {
             false
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn initial_pacing_for_test(&self) -> Option<Instant> {
+        if self.ack_eliciting_pending(INITIAL) {
+            self.pacing_at
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retry_scid_for_test(&self) -> Option<ConnectionId> {
+        self.retry_scid
     }
 
     #[cfg(test)]
@@ -2464,8 +2521,8 @@ impl<'a, const S: usize, const B: usize, const P: usize, const M: usize>
     fn after_tls(&mut self, now: Instant) -> Result<(), TransportError> {
         if let Some((mut rx, mut tx)) = self.tls.take_handshake_secrets() {
             self.keys[HANDSHAKE] = Some(LevelKeys {
-                rx: DirectionalKeys::from_secret_for_version(self.version, &rx),
-                tx: DirectionalKeys::from_secret_for_version(self.version, &tx),
+                rx: DirectionalKeys::from_traffic_secret(self.version, &rx),
+                tx: DirectionalKeys::from_traffic_secret(self.version, &tx),
             });
             rx.zeroize();
             tx.zeroize();
@@ -3490,7 +3547,31 @@ impl<'a, const S: usize, const B: usize, const P: usize, const M: usize>
             self.close_send = false;
             return self.build_datagram(now, out, true);
         }
-        self.build_datagram(now, out, false)
+        let in_flight_before = self.cc.in_flight;
+        let n = self.build_datagram(now, out, false);
+        self.update_app_limited(now, self.cc.in_flight > in_flight_before);
+        n
+    }
+
+    /// Classify the sender after a poll (RFC 9002 §7.8). The window counts as
+    /// used when it is full, or when data is waiting and only pacing or the
+    /// packet just sent holds it back. Otherwise the sender is underusing the
+    /// window: it has nothing to send, flow control blocks it, or a local
+    /// limit such as sent-packet tracking capacity does.
+    fn update_app_limited(&mut self, now: Instant, sent_tracked: bool) {
+        if self.cc.available() < MAX_DATAGRAM as u64 {
+            self.cc.app_limited = false;
+            return;
+        }
+        let mut pending = false;
+        let mut paced = false;
+        for sp in 0..3 {
+            if self.tx_ready(sp) && self.ack_eliciting_pending(sp) {
+                pending = true;
+                paced |= !self.pacing_allows(now, sp);
+            }
+        }
+        self.cc.app_limited = !(pending && (paced || sent_tracked));
     }
 
     fn build_datagram(&mut self, now: Instant, out: &mut [u8], closing: bool) -> Option<usize> {
@@ -4379,7 +4460,12 @@ mod hardening_tests {
         c.address_validated = true;
         c.peer_validated_us = true;
         c.handshake_confirmed = true;
-        c.app = Some(AppKeys::new(Version::V1, [1; 32], [2; 32]));
+        let suite = crypto::CIPHER_SUITES[0];
+        c.app = Some(AppKeys::new(
+            Version::V1,
+            TrafficSecret::from_slice(suite, &[1; crypto::MAX_HASH_LEN][..suite.hash_len()]),
+            TrafficSecret::from_slice(suite, &[2; crypto::MAX_HASH_LEN][..suite.hash_len()]),
+        ));
         c.tls.set_complete_for_test(false);
         c.cc = NewReno::new();
         c.rtt = Rtt::new(1000);
@@ -4475,7 +4561,7 @@ mod hardening_tests {
         let mut flight = [0u8; CRYPTO_SEND + 1];
         client.crypto_send[INITIAL].copy_out(0, &mut flight[..n]);
 
-        let identity = crate::Identity::from_secret_bytes(&[9; 32]).unwrap();
+        let identity = crate::auth::test_identity(9);
         let mut server_cfg = Config::new(&ALPN);
         server_cfg.identity = Some(&identity);
         let mut server = Connection::<1, 64>::new();
@@ -4544,8 +4630,11 @@ mod hardening_tests {
             .on_crypto(Instant(0), APP, CRYPTO_RECV as u64, &[1])
             .unwrap_err();
         assert_eq!(err.code, code::CRYPTO_BUFFER_EXCEEDED);
-        // Declared handshake body is 4096 bytes, plus a four-byte header.
-        let err = c.on_crypto(Instant(0), APP, 0, &[4, 0, 16, 0]).unwrap_err();
+        // Declared body is a whole receive window, plus a four-byte header.
+        let len = (CRYPTO_RECV as u32).to_be_bytes();
+        let err = c
+            .on_crypto(Instant(0), APP, 0, &[4, len[1], len[2], len[3]])
+            .unwrap_err();
         assert_eq!(err.code, code::CRYPTO_BUFFER_EXCEEDED);
     }
 
@@ -5030,6 +5119,60 @@ mod hardening_tests {
         assert!(c.poll_transmit(Instant(1001), &mut out).is_none());
     }
 
+    fn track_sent(c: &mut Connection<'static, 1, 64>, pn: u64, t: u64) -> usize {
+        let i = c.sent.iter().position(|p| !p.used).unwrap();
+        c.sent[i] = SentPacket {
+            used: true,
+            level: APP as u8,
+            ack_eliciting: true,
+            size: MAX_DATAGRAM as u16,
+            pn,
+            time: Instant(t),
+            ..SentPacket::EMPTY
+        };
+        c.cc.on_sent(MAX_DATAGRAM as u64);
+        i
+    }
+
+    #[test]
+    fn idle_sender_is_app_limited_and_window_does_not_grow() {
+        let mut c = established();
+        let mut out = [0; MAX_DATAGRAM];
+        while c.poll_transmit(Instant(1000), &mut out).is_some() {}
+        assert!(c.cc.app_limited);
+        let window = c.cc.window;
+        let i = track_sent(&mut c, 1000, 1000);
+        c.on_packet_acked(i);
+        assert_eq!(c.cc.window, window);
+    }
+
+    #[test]
+    fn cwnd_blocked_sender_grows_window() {
+        let mut c = established();
+        let mut out = [0; MAX_DATAGRAM];
+        c.keepalive_pending = true;
+        c.cc.in_flight = c.cc.window;
+        assert!(c.poll_transmit(Instant(1000), &mut out).is_none());
+        assert!(!c.cc.app_limited);
+        let window = c.cc.window;
+        let i = track_sent(&mut c, 1000, 1000);
+        c.on_packet_acked(i);
+        assert!(c.cc.window > window);
+    }
+
+    #[test]
+    fn pacing_blocked_sender_is_not_app_limited() {
+        let mut c = established();
+        let mut out = [0; MAX_DATAGRAM];
+        c.cc.app_limited = true;
+        c.keepalive_pending = true;
+        c.pacing_credit = 0;
+        c.pacing_at = Some(Instant(5000));
+        assert!(c.cc.available() >= MAX_DATAGRAM as u64);
+        assert!(c.poll_transmit(Instant(1000), &mut out).is_none());
+        assert!(!c.cc.app_limited);
+    }
+
     #[test]
     fn rng_rejection_and_default_client_auth() {
         let mut c = Connection::<1, 64>::new();
@@ -5037,15 +5180,19 @@ mod hardening_tests {
             c.connect(&CFG, Instant(0), |b| b.fill(7)),
             Err(Error::InvalidConfig(_))
         ));
+        // The seed is also the P-256 scalar, so zero is resampled.
         let mut scalar = [0; 32];
         let mut retries = 0;
         assert!(valid_scalar(&mut scalar, &mut |b: &mut [u8]| {
             retries += 1;
             b.fill(7);
         }));
-        assert_eq!(retries, 1);
+        assert_eq!(retries, usize::from(cfg!(feature = "secp256r1")));
         let mut scalar = [0; 32];
-        assert!(!valid_scalar(&mut scalar, &mut |b: &mut [u8]| b.fill(0)));
+        assert_eq!(
+            valid_scalar(&mut scalar, &mut |b: &mut [u8]| b.fill(0)),
+            !cfg!(feature = "secp256r1")
+        );
     }
 }
 

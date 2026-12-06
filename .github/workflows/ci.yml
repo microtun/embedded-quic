@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        feature_args: ['', '--features curve25519', '--features alloc', '--features alloc,curve25519']
+        feature_args: ['', '--features x25519,ed25519', '--no-default-features --features x25519,ed25519,chacha20-poly1305', '--features alloc', '--features alloc,x25519,ed25519', '--features ml-dsa-44', '--no-default-features --features x25519mlkem768,ml-dsa-44,chacha20-poly1305', '--no-default-features --features x25519,ecdsa-p384,chacha20-poly1305', '--no-default-features --features secp384r1,ecdsa-p384,aes-256-gcm', '--no-default-features --features secp384r1,ed25519,chacha20-poly1305', '--all-features']
     steps:
       - uses: actions/checkout@v7
         with:

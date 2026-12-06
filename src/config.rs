@@ -1,13 +1,7 @@
 //! Endpoint configuration.
 
+pub use crate::auth::Identity;
 use crate::packet::Version;
-use p256::ecdsa::SigningKey;
-
-/// A P-256 key pair used as a raw public key (RFC 7250) identity.
-pub struct Identity {
-    pub(crate) signing: SigningKey,
-    pub(crate) spki: [u8; 91],
-}
 
 /// How the peer is authenticated.
 #[derive(Clone, Copy, Debug)]
@@ -16,12 +10,15 @@ pub enum PeerAuth<'a> {
     None,
     /// Client only: explicitly accept an arbitrary server key. Insecure.
     InsecureAcceptAnyServer,
-    /// The peer must prove possession of one of these P-256 public keys
-    /// (65-byte uncompressed SEC1 points).
+    /// The peer must prove possession of a key whose DER SubjectPublicKeyInfo
+    /// has one of these SHA-256 digests (see [`Identity::spki_sha256`]). Any
+    /// enabled key type may be pinned: ML-DSA-44 (`ml-dsa-44`, default),
+    /// ML-DSA-65/87, Ed25519 (`ed25519`), P-256 (`ecdsa-p256`)
+    /// or P-384 (`ecdsa-p384`).
     ///
     /// * Server: requests a client raw public key (mutual authentication).
     /// * Client: pins the server's key.
-    Pinned(&'a [[u8; 65]]),
+    Pinned(&'a [[u8; 32]]),
 }
 
 /// Connection configuration. Usually lives in a `static`.
@@ -33,7 +30,8 @@ pub struct Config<'a> {
     pub alpn: &'a [&'a [u8]],
     /// Client: optional ASCII DNS hostname (1..=253 bytes, labels of 1..=63
     /// bytes, no trailing dot or IP literal; use A-labels for IDNs).
-    /// SNI, ALPN and transport parameters must fit the 678-byte ClientHello.
+    /// SNI, ALPN and transport parameters must fit the ClientHello encoding
+    /// budget: 640 bytes, plus room for each enabled additional key share.
     pub server_name: Option<&'a str>,
     /// Our key pair. Required for servers; for clients enables mutual auth.
     pub identity: Option<&'a Identity>,

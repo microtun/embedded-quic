@@ -104,6 +104,10 @@ pub struct NewReno {
     pub in_flight: u64,
     pub ssthresh: u64,
     pub recovery_start: Option<Instant>,
+    /// The sender is not using its congestion window: it ran out of data, or
+    /// was held back by flow control or a local limit, rather than by the
+    /// window or pacing. While set, ACKs do not grow the window (RFC 9002 §7.8).
+    pub app_limited: bool,
     acked_bytes: u64,
 }
 
@@ -114,6 +118,7 @@ impl NewReno {
         in_flight: 0,
         ssthresh: 0,
         recovery_start: None,
+        app_limited: false,
         acked_bytes: 0,
     };
 
@@ -123,6 +128,7 @@ impl NewReno {
             in_flight: 0,
             ssthresh: u64::MAX,
             recovery_start: None,
+            app_limited: false,
             acked_bytes: 0,
         }
     }
@@ -143,6 +149,11 @@ impl NewReno {
     pub fn on_ack(&mut self, bytes: u64, time_sent: Instant) {
         self.remove(bytes);
         if self.recovery_start.is_some_and(|r| time_sent <= r) {
+            return;
+        }
+        // RFC 9002 §7.8: an underutilized window has not been shown to be
+        // sustainable, so neither slow start nor congestion avoidance grows it.
+        if self.app_limited {
             return;
         }
         if self.window < self.ssthresh {
@@ -251,5 +262,27 @@ mod tests {
         assert_eq!(Instant::from_millis(u64::MAX), Instant(u64::MAX));
         assert_eq!(pacing_delay(MAX_DATAGRAM, u64::MAX, 1), u64::MAX);
         assert_eq!(pacing_delay(1200, 10_000, 12_000), 1000);
+    }
+
+    #[test]
+    fn app_limited_acks_do_not_grow_window() {
+        for ssthresh in [u64::MAX, INITIAL_WINDOW] {
+            let mut cc = NewReno::new();
+            cc.ssthresh = ssthresh;
+            cc.app_limited = true;
+            for _ in 0..100 {
+                cc.on_sent(MAX_DATAGRAM as u64);
+                cc.on_ack(MAX_DATAGRAM as u64, Instant(0));
+            }
+            assert_eq!(cc.window, INITIAL_WINDOW);
+            assert_eq!(cc.in_flight, 0);
+
+            cc.app_limited = false;
+            for _ in 0..100 {
+                cc.on_sent(MAX_DATAGRAM as u64);
+                cc.on_ack(MAX_DATAGRAM as u64, Instant(0));
+            }
+            assert!(cc.window > INITIAL_WINDOW);
+        }
     }
 }

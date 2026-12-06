@@ -91,8 +91,8 @@ pub fn write_version_negotiation(datagram: &[u8], out: &mut [u8]) -> Option<usiz
 
 /// Stateless Retry (RFC 9000 §8.1.2) for servers.
 ///
-/// Without Retry, any spoofed Initial makes the server run a full P-256
-/// handshake (key generation, ECDH, signature) and hold a connection slot
+/// Without Retry, any spoofed Initial makes the server run a full
+/// handshake (key exchange and signature) and hold a connection slot
 /// until the handshake times out. With Retry, a new client must first echo a
 /// token that only reaches its real address, so off-path attackers can neither
 /// spend server CPU nor fill slots. The cost is one extra round trip.
@@ -918,13 +918,13 @@ mod tests {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
-    use crate::{Identity, PeerAuth};
+    use crate::PeerAuth;
 
     #[test]
     fn protected_initial_with_tls_error_sends_close() {
         static SERVER_ALPN: [&[u8]; 1] = [b"server"];
         static CLIENT_ALPN: [&[u8]; 1] = [b"client"];
-        let identity = Identity::from_secret_bytes(&[1; 32]).unwrap();
+        let identity = crate::auth::test_identity(1);
         let mut server_cfg = Config::new(&SERVER_ALPN);
         server_cfg.identity = Some(&identity);
         let mut client_cfg = Config::new(&CLIENT_ALPN);
@@ -944,12 +944,33 @@ mod admission_tests {
             }
         ));
 
-        // Test the direct accept path independently, with an untouched copy
-        // of exactly the packet passed to Endpoint below.
+        // Feed identical copies of the complete ClientHello to both paths.
+        // Multiple KEM shares can exceed the initial two-packet pacing burst.
         let mut direct = Connection::<1, 64>::new();
         let mut direct_buf = buf;
         let result = direct.accept(&server_cfg, Instant(0), &mut direct_buf[..n], |b| b.fill(8));
         assert_eq!(result, Ok(()), "direct accept: {:?}", direct.close_reason());
+        let mut ep = Endpoint::new(&server_cfg, ArrayStore::<u8, 1, 1, 64>::new());
+        let mut reply = [0; 64];
+        let outcome = ep.handle_datagram(Instant(0), 1, &mut buf[..n], &mut reply, |b| b.fill(8));
+        let Handled::Accepted(h) = outcome else {
+            panic!("valid Initial with TLS error must retain its closing slot; got {outcome:?}")
+        };
+        let mut now = Instant(0);
+        loop {
+            while let Some(n) = client.poll_transmit(now, &mut buf) {
+                let mut copy = buf;
+                direct.handle_datagram(now, &mut copy[..n]);
+                let outcome = ep.handle_datagram(now, 1, &mut buf[..n], &mut reply, |b| b.fill(8));
+                assert_eq!(outcome, Handled::Delivered(h));
+            }
+            let Some(next) = client.initial_pacing_for_test() else {
+                break;
+            };
+            assert!(next > now);
+            now = next;
+            client.handle_timeout(now);
+        }
         assert!(
             matches!(direct.close_reason(), Some(crate::CloseReason::LocalError(e))
             if e.code == 0x178 && e.reason == "tls: no common ALPN"),
@@ -958,24 +979,16 @@ mod admission_tests {
         );
         let mut direct_close = [0; MIN_INITIAL_SIZE];
         assert!(
-            direct
-                .poll_transmit(Instant(0), &mut direct_close)
-                .is_some(),
+            direct.poll_transmit(now, &mut direct_close).is_some(),
             "direct closing connection must emit a packet"
         );
 
-        let mut ep = Endpoint::new(&server_cfg, ArrayStore::<u8, 1, 1, 64>::new());
-        let mut reply = [0; 64];
-        let outcome = ep.handle_datagram(Instant(0), 1, &mut buf[..n], &mut reply, |b| b.fill(8));
-        let Handled::Accepted(h) = outcome else {
-            panic!("valid Initial with TLS error must retain its closing slot; got {outcome:?}")
-        };
         let reason = ep.connection(h).unwrap().close_reason();
         assert!(matches!(reason, Some(crate::CloseReason::LocalError(e))
             if e.code == 0x178 && e.reason == "tls: no common ALPN"));
-        let (to, n) = ep.poll_transmit(Instant(0), &mut buf).unwrap();
+        let (to, n) = ep.poll_transmit(now, &mut buf).unwrap();
         assert_eq!(to, 1);
-        client.handle_datagram(Instant(0), &mut buf[..n]);
+        client.handle_datagram(now, &mut buf[..n]);
         assert_eq!(
             client.close_reason(),
             Some(crate::CloseReason::Peer {
@@ -991,7 +1004,7 @@ mod admission_tests {
     #[test]
     fn invalid_initial_does_not_reserve_slot_and_stale_handle_is_rejected() {
         static ALPN: [&[u8]; 1] = [b"test"];
-        let identity = Identity::from_secret_bytes(&[1; 32]).unwrap();
+        let identity = crate::auth::test_identity(1);
         let mut server_cfg = Config::new(&ALPN);
         server_cfg.identity = Some(&identity);
         server_cfg.handshake_timeout_ms = 5;
@@ -1051,15 +1064,13 @@ mod admission_tests {
     fn retry_setup(version: Version) -> (&'static Config<'static>, &'static Config<'static>) {
         static ALPN: [&[u8]; 1] = [b"test"];
         extern crate std;
-        let identity = std::boxed::Box::leak(std::boxed::Box::new(
-            Identity::from_secret_bytes(&[1; 32]).unwrap(),
-        ));
+        let identity = std::boxed::Box::leak(std::boxed::Box::new(crate::auth::test_identity(1)));
         let mut s = Config::new(&ALPN);
         s.identity = Some(identity);
         let mut c = Config::new(&ALPN);
         c.version = version;
         c.peer_auth = PeerAuth::Pinned(std::boxed::Box::leak(std::boxed::Box::new([
-            identity.public_key()
+            identity.spki_sha256()
         ])));
         (
             std::boxed::Box::leak(std::boxed::Box::new(c)),
@@ -1162,6 +1173,19 @@ mod admission_tests {
             panic!("expected a Retry")
         };
         assert_eq!(ep.handles().count(), 0, "no state before the token returns");
+        // A fragmented ClientHello may produce additional Initials in the
+        // first pacing burst. A stateless server replies to them too; the
+        // client must ignore later Retries (RFC 9000 §17.2.5.2).
+        let mut stray = [0u8; MAX_RETRY_PACKET_LEN];
+        let mut stray_len = None;
+        while let Some(n) = client.poll_transmit(Instant(0), &mut buf) {
+            let Handled::Reply(r) =
+                ep.handle_datagram(Instant(0), 1, &mut buf[..n], &mut stray, counter_rng())
+            else {
+                panic!("expected a Retry for the rest of the first flight")
+            };
+            stray_len = Some(r);
+        }
         // Even a Retry with a valid integrity tag must be ignored when its
         // version differs from the original Initial.
         let wrong_version = match version {
@@ -1179,9 +1203,20 @@ mod admission_tests {
         client.handle_datagram(Instant(1), &mut wrong[..r]);
         assert!(client.poll_transmit(Instant(1), &mut buf).is_none());
         client.handle_datagram(Instant(1), &mut reply[..r]);
+        if let Some(n) = stray_len {
+            let accepted_retry = client.retry_scid_for_test();
+            assert!(accepted_retry.is_some());
+            client.handle_datagram(Instant(1), &mut stray[..n]);
+            assert_eq!(
+                client.retry_scid_for_test(),
+                accepted_retry,
+                "second Retry must be ignored"
+            );
+        }
         let mut now = Instant(1);
         let mut accepted = None;
-        for _ in 0..50 {
+        // Fragmented hellos and authentication flights can need several bursts.
+        for _ in 0..2000 {
             while let Some(n) = client.poll_transmit(now, &mut buf) {
                 match ep.handle_datagram(now, 1, &mut buf[..n], &mut reply, counter_rng()) {
                     Handled::Accepted(h) => accepted = Some(h),

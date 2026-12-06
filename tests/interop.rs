@@ -1,5 +1,19 @@
 //! Interoperability tests against quinn (rustls, raw public keys) over real UDP.
 
+// The ring-backed test provider only supports classical signatures.
+#![cfg(all(
+    any(feature = "ecdsa-p256", feature = "ecdsa-p384", feature = "ed25519"),
+    any(
+        feature = "x25519mlkem768",
+        feature = "secp256r1mlkem768",
+        feature = "ml-kem-768",
+        feature = "ml-kem-1024",
+        feature = "x25519",
+        feature = "secp256r1",
+        feature = "secp384r1"
+    )
+))]
+
 mod common;
 use common::*;
 use embedded_quic::*;
@@ -8,7 +22,10 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "ecdsa-p256")]
 use p256::pkcs8::EncodePrivateKey;
+#[cfg(all(feature = "ecdsa-p384", not(feature = "ecdsa-p256")))]
+use p384::pkcs8::EncodePrivateKey;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{
     CryptoProvider, WebPkiSupportedAlgorithms, verify_tls13_signature_with_raw_key,
@@ -21,42 +38,74 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 
+const INTEROP_KEY_KINDS: &[KeyKind] = &[
+    #[cfg(feature = "ecdsa-p256")]
+    KeyKind::P256,
+    #[cfg(feature = "ecdsa-p384")]
+    KeyKind::P384,
+    #[cfg(feature = "ed25519")]
+    KeyKind::Ed25519,
+];
+
 const ALPN: &[u8] = b"embedded-quic-interop";
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(CryptoProvider {
+        kx_groups: supported_test_groups().collect(),
+        ..rustls::crypto::ring::default_provider()
+    })
 }
 
-/// A P-256 key in both embedded-quic and rustls form.
+/// A key in both embedded-quic and rustls form.
 struct TestKey {
-    secret: [u8; 32],
+    kind: KeyKind,
+    secret: [u8; 48],
     id: &'static Identity,
 }
 
 impl TestKey {
+    /// A key of the build's first key type (P-256 when enabled).
     fn new() -> Self {
-        loop {
-            let mut k = [0u8; 32];
-            rng(&mut k);
-            if let Some(id) = Identity::from_secret_bytes(&k) {
-                return TestKey {
-                    secret: k,
-                    id: leak(id),
-                };
-            }
-        }
+        Self::of(INTEROP_KEY_KINDS[0])
+    }
+    fn of(kind: KeyKind) -> Self {
+        let (id, secret) = identity_with_secret(kind);
+        TestKey { kind, secret, id }
     }
     fn spki(&self) -> Vec<u8> {
         self.id.spki_der().to_vec()
     }
+    fn pkcs8(&self) -> Vec<u8> {
+        match self.kind {
+            #[cfg(feature = "ecdsa-p256")]
+            KeyKind::P256 => {
+                let sk = p256::SecretKey::from_slice(&self.secret[..32]).unwrap();
+                sk.to_pkcs8_der().unwrap().as_bytes().to_vec()
+            }
+            #[cfg(feature = "ecdsa-p384")]
+            KeyKind::P384 => {
+                let sk = p384::SecretKey::from_slice(&self.secret).unwrap();
+                sk.to_pkcs8_der().unwrap().as_bytes().to_vec()
+            }
+            // RFC 8410 §7 OneAsymmetricKey v1: id-Ed25519 and the 32-byte key.
+            #[cfg(feature = "ed25519")]
+            KeyKind::Ed25519 => {
+                let mut der = hex::decode("302e020100300506032b657004220420").unwrap();
+                der.extend_from_slice(&self.secret[..32]);
+                der
+            }
+            #[cfg(feature = "ml-dsa-44")]
+            KeyKind::MlDsa44 => unreachable!("ring-backed interop tests use classical keys"),
+            #[cfg(feature = "ml-dsa-65")]
+            KeyKind::MlDsa65 => unreachable!("ring-backed interop tests use classical keys"),
+            #[cfg(feature = "ml-dsa-87")]
+            KeyKind::MlDsa87 => unreachable!("ring-backed interop tests use classical keys"),
+        }
+    }
     fn certified(&self) -> Arc<CertifiedKey> {
-        let sk = p256::SecretKey::from_slice(&self.secret).unwrap();
-        let der = sk.to_pkcs8_der().unwrap();
         let key = provider()
             .key_provider
-            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-                der.as_bytes().to_vec(),
-            )))
+            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.pkcs8())))
             .unwrap();
         Arc::new(CertifiedKey::new(
             vec![CertificateDer::from(self.spki())],
@@ -174,6 +223,13 @@ impl ClientCertVerifier for PinnedRpk {
     }
 }
 
+fn initial_suite() -> rustls::quic::Suite {
+    match rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256 {
+        rustls::SupportedCipherSuite::Tls13(suite) => suite.quic_suite().unwrap(),
+        _ => unreachable!(),
+    }
+}
+
 fn quinn_server_config(
     server: &TestKey,
     client: Option<&TestKey>,
@@ -190,7 +246,8 @@ fn quinn_server_config(
         rustls::server::AlwaysResolvesServerRawPublicKeys::new(server.certified()),
     ));
     tls.alpn_protocols = vec![ALPN.to_vec()];
-    let qc = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let qc = quinn::crypto::rustls::QuicServerConfig::with_initial(Arc::new(tls), initial_suite())
+        .unwrap();
     quinn::ServerConfig::with_crypto(Arc::new(qc))
 }
 
@@ -215,7 +272,8 @@ fn quinn_client_config_with(
         None => b.with_no_client_auth(),
     };
     tls.alpn_protocols = vec![ALPN.to_vec()];
-    let qc = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let qc = quinn::crypto::rustls::QuicClientConfig::with_initial(Arc::new(tls), initial_suite())
+        .unwrap();
     quinn::ClientConfig::new(Arc::new(qc))
 }
 
@@ -228,7 +286,7 @@ fn our_config(
     let mut c = Config::new(alpn);
     c.identity = me.map(|k| k.id);
     if let Some(p) = peer {
-        c.peer_auth = PeerAuth::Pinned(leak([p.id.public_key()]));
+        c.peer_auth = PeerAuth::Pinned(leak([p.id.spki_sha256()]));
     }
     if is_client {
         if peer.is_none() {
@@ -372,13 +430,14 @@ fn run_our_client(
 }
 
 async fn quinn_echo_server(endpoint: quinn::Endpoint, retry: bool) -> Option<Vec<u8>> {
-    let incoming = endpoint.accept().await?;
-    let incoming = if retry && !incoming.remote_address_validated() {
+    let mut incoming = endpoint.accept().await?;
+    // A ClientHello carrying an X25519MLKEM768 share spans two Initial
+    // datagrams. The second can surface as its own unvalidated Incoming; it
+    // gets a Retry too, which the client must ignore (RFC 9000 §17.2.5.2).
+    while retry && !incoming.remote_address_validated() {
         incoming.retry().unwrap();
-        endpoint.accept().await?
-    } else {
-        incoming
-    };
+        incoming = endpoint.accept().await?;
+    }
     let conn = incoming.await.expect("quinn: handshake failed");
     let peer_key = conn
         .peer_identity()
@@ -404,9 +463,23 @@ fn our_client_vs_quinn_with(
     size: usize,
     crypto: Arc<CryptoProvider>,
 ) {
+    let kinds = (INTEROP_KEY_KINDS[0], INTEROP_KEY_KINDS[0]);
+    our_client_vs_quinn_keys(mutual, retry, loss, key_update, size, crypto, kinds);
+}
+
+/// `kinds` is (server key type, client key type).
+fn our_client_vs_quinn_keys(
+    mutual: bool,
+    retry: bool,
+    loss: u64,
+    key_update: bool,
+    size: usize,
+    crypto: Arc<CryptoProvider>,
+    kinds: (KeyKind, KeyKind),
+) {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let skey = TestKey::new();
-    let ckey = TestKey::new();
+    let skey = TestKey::of(kinds.0);
+    let ckey = TestKey::of(kinds.1);
     let sc = quinn_server_config(&skey, mutual.then_some(&ckey), crypto);
     let endpoint =
         rt.block_on(async { quinn::Endpoint::server(sc, "127.0.0.1:0".parse().unwrap()).unwrap() });
@@ -414,7 +487,7 @@ fn our_client_vs_quinn_with(
     let server = rt.spawn(quinn_echo_server(endpoint, retry));
     let cfg = our_config(mutual.then_some(&ckey), Some(&skey), true);
     let conn = run_our_client(addr, cfg, payload(size), loss, key_update);
-    assert_eq!(conn.peer_public_key(), Some(&skey.id.public_key()));
+    assert_eq!(conn.peer_spki_sha256(), Some(&skey.id.spki_sha256()));
     assert_eq!(conn.alpn(), ALPN);
     let peer_key = rt.block_on(server).unwrap();
     if mutual {
@@ -424,23 +497,70 @@ fn our_client_vs_quinn_with(
 }
 
 fn supported_test_groups() -> impl Iterator<Item = &'static dyn rustls::crypto::SupportedKxGroup> {
-    use rustls::crypto::ring::kx_group::SECP256R1;
     [
-        #[cfg(feature = "curve25519")]
+        #[cfg(feature = "x25519mlkem768")]
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        #[cfg(feature = "secp256r1mlkem768")]
+        rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768,
+        // P-384/ML-KEM-1024 is not exposed by the pinned rustls provider.
+        #[cfg(feature = "ml-kem-1024")]
+        rustls::crypto::aws_lc_rs::kx_group::MLKEM1024,
+        #[cfg(feature = "ml-kem-768")]
+        rustls::crypto::aws_lc_rs::kx_group::MLKEM768,
+        #[cfg(feature = "secp384r1")]
+        rustls::crypto::ring::kx_group::SECP384R1,
+        #[cfg(feature = "x25519")]
         rustls::crypto::ring::kx_group::X25519,
-        SECP256R1,
+        #[cfg(feature = "secp256r1")]
+        rustls::crypto::ring::kx_group::SECP256R1,
     ]
     .into_iter()
 }
 
 #[test]
-fn client_connects_to_single_group_servers() {
+fn each_supported_group_interoperates_in_both_roles() {
     for group in supported_test_groups() {
         let p = CryptoProvider {
             kx_groups: vec![group],
             ..rustls::crypto::ring::default_provider()
         };
-        our_client_vs_quinn_with(true, false, 0, false, 3_000, Arc::new(p));
+        let p = Arc::new(p);
+        our_client_vs_quinn_with(true, false, 0, false, 3_000, p.clone());
+        quinn_client_vs_our_server_with(true, 0, false, 3_000, 1, p);
+    }
+}
+
+/// Force each enabled cipher independently in both roles, including key updates.
+#[test]
+fn each_enabled_cipher_interoperates() {
+    use rustls::crypto::ring::cipher_suite;
+    for suite in [
+        #[cfg(feature = "aes-128-gcm")]
+        cipher_suite::TLS13_AES_128_GCM_SHA256,
+        #[cfg(feature = "aes-256-gcm")]
+        cipher_suite::TLS13_AES_256_GCM_SHA384,
+        #[cfg(feature = "chacha20-poly1305")]
+        cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    ] {
+        let mut p = (*provider()).clone();
+        p.cipher_suites = vec![suite];
+        let p = Arc::new(p);
+        our_client_vs_quinn_with(true, false, 0, true, 60000, p.clone());
+        quinn_client_vs_our_server_with(true, 0, true, 60000, 1, p);
+    }
+}
+
+/// Every pairing of enabled key types interoperates, with mutual
+/// authentication, in both roles.
+#[test]
+fn all_key_type_pairs_interoperate() {
+    for &server in INTEROP_KEY_KINDS {
+        for &client in INTEROP_KEY_KINDS {
+            eprintln!("server {server:?}, client {client:?}");
+            let kinds = (server, client);
+            our_client_vs_quinn_keys(true, false, 0, false, 3_000, provider(), kinds);
+            quinn_client_vs_our_server_keys(true, 0, false, 3_000, 1, provider(), kinds);
+        }
     }
 }
 
@@ -548,9 +668,31 @@ fn quinn_client_vs_our_server_with(
     streams: usize,
     client_provider: Arc<CryptoProvider>,
 ) {
+    let kinds = (INTEROP_KEY_KINDS[0], INTEROP_KEY_KINDS[0]);
+    quinn_client_vs_our_server_keys(
+        mutual,
+        loss,
+        key_update,
+        size,
+        streams,
+        client_provider,
+        kinds,
+    );
+}
+
+/// `kinds` is (server key type, client key type).
+fn quinn_client_vs_our_server_keys(
+    mutual: bool,
+    loss: u64,
+    key_update: bool,
+    size: usize,
+    streams: usize,
+    client_provider: Arc<CryptoProvider>,
+    kinds: (KeyKind, KeyKind),
+) {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let skey = TestKey::new();
-    let ckey = TestKey::new();
+    let skey = TestKey::of(kinds.0);
+    let ckey = TestKey::of(kinds.1);
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = sock.local_addr().unwrap();
     let cfg = {
@@ -558,7 +700,7 @@ fn quinn_client_vs_our_server_with(
         let mut c = Config::new(alpn);
         c.identity = Some(skey.id);
         if mutual {
-            c.peer_auth = PeerAuth::Pinned(leak([ckey.id.public_key()]));
+            c.peer_auth = PeerAuth::Pinned(leak([ckey.id.spki_sha256()]));
         }
         c.max_remote_bidi_streams = 4;
         c.idle_timeout_ms = 10_000;
@@ -603,7 +745,7 @@ fn quinn_client_vs_our_server_with(
         Some(CloseReason::Peer { app: true, code: 0 })
     );
     if mutual {
-        assert_eq!(conn.peer_public_key(), Some(&ckey.id.public_key()));
+        assert_eq!(conn.peer_spki_sha256(), Some(&ckey.id.spki_sha256()));
     }
     eprintln!("server stats: {:?}", conn.stats());
 }
@@ -628,20 +770,31 @@ fn server_key_update() {
     quinn_client_vs_our_server(false, 0, true, 60_000, 2);
 }
 
-/// Force a retry for each group by sending only a P-384 share in ClientHello1.
+/// Force a retry by leading with a disabled group or a weaker P-256 share.
 #[test]
 fn server_hello_retry_request() {
-    use rustls::crypto::ring::kx_group::SECP384R1;
+    use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+    let first = if !cfg!(feature = "secp384r1") {
+        SECP384R1
+    } else if !cfg!(feature = "x25519") {
+        X25519
+    } else {
+        // If P-256 is enabled, it is the lowest-priority supported group.
+        SECP256R1
+    };
     for group in supported_test_groups() {
+        if first.name() == group.name() {
+            continue;
+        }
         let p = CryptoProvider {
-            kx_groups: vec![SECP384R1, group],
+            kx_groups: vec![first, group],
             ..rustls::crypto::ring::default_provider()
         };
         quinn_client_vs_our_server_with(true, 0, false, 3_000, 1, Arc::new(p));
     }
 }
 
-#[cfg(feature = "curve25519")]
+#[cfg(feature = "x25519")]
 #[test]
 fn server_accepts_x25519_only_client() {
     use rustls::crypto::ring::kx_group::X25519;
@@ -653,18 +806,19 @@ fn server_accepts_x25519_only_client() {
 }
 
 /// Client offers P-256 first: handshake completes without HelloRetryRequest.
+#[cfg(feature = "secp256r1")]
 #[test]
 fn server_p256_first_no_retry() {
-    use rustls::crypto::ring::kx_group::{SECP256R1, X25519};
+    use rustls::crypto::ring::kx_group::SECP256R1;
     let p = CryptoProvider {
-        kx_groups: vec![SECP256R1, X25519],
+        kx_groups: vec![SECP256R1],
         ..rustls::crypto::ring::default_provider()
     };
     quinn_client_vs_our_server_with(false, 0, false, 3_000, 1, Arc::new(p));
 }
 
 /// Without X25519, an X25519-first client can retry with P-256.
-#[cfg(not(feature = "curve25519"))]
+#[cfg(all(not(feature = "x25519"), feature = "secp256r1"))]
 #[test]
 fn server_x25519_first_retries_with_p256() {
     use rustls::crypto::ring::kx_group::{SECP256R1, X25519};
@@ -675,13 +829,62 @@ fn server_x25519_first_retries_with_p256() {
     quinn_client_vs_our_server_with(true, 0, false, 3_000, 1, Arc::new(p));
 }
 
-/// A client that offers only P-384 is refused cleanly.
+/// A client offering only X25519MLKEM768 completes the post-quantum
+/// handshake; its ClientHello spans two Initial packets.
+#[cfg(feature = "x25519mlkem768")]
+#[test]
+fn server_accepts_hybrid_only_client() {
+    let p = CryptoProvider {
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
+        ..rustls::crypto::ring::default_provider()
+    };
+    quinn_client_vs_our_server_with(true, 5, false, 3_000, 1, Arc::new(p));
+}
+
+/// Without X25519MLKEM768, a client that leads with it retries with P-256.
+#[cfg(all(not(feature = "x25519mlkem768"), feature = "secp256r1"))]
+#[test]
+fn server_without_hybrid_retries_with_p256() {
+    use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
+    use rustls::crypto::ring::kx_group::SECP256R1;
+    let p = CryptoProvider {
+        kx_groups: vec![X25519MLKEM768, SECP256R1],
+        ..rustls::crypto::ring::default_provider()
+    };
+    quinn_client_vs_our_server_with(true, 0, false, 3_000, 1, Arc::new(p));
+}
+
+/// With `p256` disabled, a P-256-only client is refused cleanly.
+#[cfg(not(feature = "secp256r1"))]
+#[test]
+fn server_rejects_p256_only_client() {
+    reject_single_group_client(rustls::crypto::ring::kx_group::SECP256R1);
+}
+
+#[cfg(not(feature = "secp256r1mlkem768"))]
+#[test]
+fn server_rejects_disabled_p256_hybrid_client() {
+    reject_single_group_client(rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768);
+}
+
+#[cfg(feature = "secp384r1")]
+#[test]
+fn server_accepts_p384_only_client() {
+    let p = CryptoProvider {
+        kx_groups: vec![rustls::crypto::ring::kx_group::SECP384R1],
+        ..rustls::crypto::ring::default_provider()
+    };
+    quinn_client_vs_our_server_with(true, 0, false, 3_000, 1, Arc::new(p));
+}
+
+/// A client that offers only P-384 is refused cleanly when disabled.
+#[cfg(not(feature = "secp384r1"))]
 #[test]
 fn server_rejects_p384_only_client() {
     reject_single_group_client(rustls::crypto::ring::kx_group::SECP384R1);
 }
 
-#[cfg(not(feature = "curve25519"))]
+#[cfg(not(feature = "x25519"))]
 #[test]
 fn server_rejects_x25519_only_client() {
     reject_single_group_client(rustls::crypto::ring::kx_group::X25519);
@@ -853,8 +1056,15 @@ fn endpoint_test<
     assert_eq!(accepted, clients);
     assert_eq!(closed, clients);
     if retry {
-        // Every client must have gone through exactly one Retry first.
-        assert_eq!(retries, clients);
+        // Every client must have gone through a Retry first. The stateless
+        // server answers each datagram of a client's first flight, and an
+        // large ClientHello can span several; clients ignore later Retries.
+        // rustls sends one initial share (plus a possible classical component).
+        let per_client = 3;
+        assert!(
+            (clients..=clients * per_client).contains(&retries),
+            "retries={retries}"
+        );
     } else {
         assert_eq!(retries, 0);
     }

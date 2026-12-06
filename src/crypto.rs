@@ -1,16 +1,20 @@
-//! QUIC packet protection (RFC 9001 §5) for TLS_AES_128_GCM_SHA256.
+//! QUIC packet protection (RFC 9001 §5) for enabled TLS 1.3 cipher suites.
 //!
-//! Only raw key material (44 bytes per direction) is stored; AES key schedules
+//! Only raw key material is stored; cipher key schedules
 //! are expanded on use to keep per-connection RAM small.
 
 use crate::packet::Version;
 use crate::types::MAX_CID_LEN;
-use aes::Aes128;
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
+use aes_gcm::Aes128Gcm;
 use aes_gcm::aead::AeadInOut;
-use aes_gcm::{Aes128Gcm, Nonce, Tag};
+use aes_gcm::aead::consts::{U12, U16};
 use hkdf::Hkdf;
-use sha2::Sha256;
+use hmac::{Hmac, Mac};
+#[cfg(sha384)]
+use sha2::Sha384;
+use sha2::digest::block_api::EagerHash;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 /// AES-128-GCM authentication tag length, including Retry integrity tags (RFC 9001 §5.3, §5.8).
@@ -47,9 +51,28 @@ const RETRY_NONCE_V2: [u8; 12] = [
 
 pub type Secret = [u8; 32];
 
-/// HKDF-Expand-Label from TLS 1.3 (RFC 8446 §7.1), SHA-256.
-pub fn hkdf_expand_label(secret: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) {
-    let hk = Hkdf::<Sha256>::from_prk(secret).expect("prk length");
+/// Hash function of a TLS 1.3 cipher suite. SHA-256 is always available:
+/// QUIC Initial keys use it whichever suites are enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hash {
+    Sha256,
+    #[cfg(sha384)]
+    Sha384,
+}
+
+impl Hash {
+    pub(crate) const fn output_len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            #[cfg(sha384)]
+            Self::Sha384 => 48,
+        }
+    }
+}
+
+/// HKDF-Expand-Label from TLS 1.3 (RFC 8446 §7.1).
+fn expand_label<H: EagerHash>(secret: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) {
+    let hk = Hkdf::<H>::from_prk(secret).expect("prk length");
     let len = (out.len() as u16).to_be_bytes();
     let llen = [(b"tls13 ".len() + label.len()) as u8];
     let clen = [context.len() as u8];
@@ -57,11 +80,168 @@ pub fn hkdf_expand_label(secret: &[u8], label: &[u8], context: &[u8], out: &mut 
         .expect("hkdf output length");
 }
 
+/// HKDF-Extract into a traffic secret, wiping the intermediate PRK copy.
+fn extract_secret<H: EagerHash>(suite: CipherSuite, salt: &[u8], ikm: &[u8]) -> TrafficSecret {
+    let (mut prk, _) = Hkdf::<H>::extract(Some(salt), ikm);
+    let secret = TrafficSecret::from_slice(suite, &prk);
+    prk.as_mut_slice().zeroize();
+    secret
+}
+
+/// HMAC for the TLS Finished message (RFC 8446 §4.4.4).
+fn finished_mac<H: EagerHash>(suite: CipherSuite, key: &[u8], transcript: &[u8]) -> TrafficSecret {
+    let mut mac = <Hmac<H> as KeyInit>::new_from_slice(key).expect("hmac key");
+    mac.update(transcript);
+    TrafficSecret::from_slice(suite, &mac.finalize().into_bytes())
+}
+
+/// HKDF-Expand-Label from TLS 1.3 (RFC 8446 §7.1), SHA-256.
+pub fn hkdf_expand_label(secret: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) {
+    expand_label::<Sha256>(secret, label, context, out);
+}
+
 pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> Secret {
     let (prk, _) = Hkdf::<Sha256>::extract(Some(salt), ikm);
     let mut s = [0u8; 32];
     s.copy_from_slice(&prk);
     s
+}
+
+/// Negotiated TLS 1.3 cipher suite. Initial and Retry always use AES-128.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum CipherSuite {
+    #[cfg(feature = "aes-128-gcm")]
+    Aes128GcmSha256 = 0x1301,
+    #[cfg(feature = "aes-256-gcm")]
+    Aes256GcmSha384 = 0x1302,
+    #[cfg(feature = "chacha20-poly1305")]
+    ChaCha20Poly1305Sha256 = 0x1303,
+}
+
+/// Fixed local preference; both 256-bit ciphers precede AES-128.
+pub const CIPHER_SUITES: &[CipherSuite] = &[
+    #[cfg(feature = "aes-256-gcm")]
+    CipherSuite::Aes256GcmSha384,
+    #[cfg(feature = "chacha20-poly1305")]
+    CipherSuite::ChaCha20Poly1305Sha256,
+    #[cfg(feature = "aes-128-gcm")]
+    CipherSuite::Aes128GcmSha256,
+];
+pub(crate) const MAX_HASH_LEN: usize = if cfg!(sha384) { 48 } else { 32 };
+const MAX_KEY_LEN: usize = if cfg!(any(feature = "aes-256-gcm", feature = "chacha20-poly1305")) {
+    32
+} else {
+    16
+};
+
+impl CipherSuite {
+    pub(crate) fn from_wire(id: u16) -> Option<Self> {
+        CIPHER_SUITES.iter().copied().find(|s| *s as u16 == id)
+    }
+    pub(crate) const fn hash(self) -> Hash {
+        match self {
+            #[cfg(feature = "aes-128-gcm")]
+            Self::Aes128GcmSha256 => Hash::Sha256,
+            #[cfg(feature = "aes-256-gcm")]
+            Self::Aes256GcmSha384 => Hash::Sha384,
+            #[cfg(feature = "chacha20-poly1305")]
+            Self::ChaCha20Poly1305Sha256 => Hash::Sha256,
+        }
+    }
+    pub const fn hash_len(self) -> usize {
+        self.hash().output_len()
+    }
+    const fn packet_cipher(self) -> PacketCipher {
+        match self {
+            #[cfg(feature = "aes-128-gcm")]
+            Self::Aes128GcmSha256 => PacketCipher::Aes128Gcm,
+            #[cfg(feature = "aes-256-gcm")]
+            Self::Aes256GcmSha384 => PacketCipher::Aes256Gcm,
+            #[cfg(feature = "chacha20-poly1305")]
+            Self::ChaCha20Poly1305Sha256 => PacketCipher::ChaCha20Poly1305,
+        }
+    }
+    pub(crate) fn digest(self, bytes: &[u8]) -> TrafficSecret {
+        match self.hash() {
+            Hash::Sha256 => TrafficSecret::from_slice(self, &Sha256::digest(bytes)),
+            #[cfg(sha384)]
+            Hash::Sha384 => TrafficSecret::from_slice(self, &Sha384::digest(bytes)),
+        }
+    }
+    pub(crate) fn extract(self, salt: &[u8], ikm: &[u8]) -> TrafficSecret {
+        match self.hash() {
+            Hash::Sha256 => extract_secret::<Sha256>(self, salt, ikm),
+            #[cfg(sha384)]
+            Hash::Sha384 => extract_secret::<Sha384>(self, salt, ikm),
+        }
+    }
+}
+
+/// A TLS traffic secret with its negotiated suite. The backing array is sized
+/// at compile time for the largest enabled hash, never heap allocated.
+#[derive(Clone, Copy)]
+pub struct TrafficSecret {
+    suite: CipherSuite,
+    bytes: [u8; MAX_HASH_LEN],
+}
+impl Zeroize for TrafficSecret {
+    fn zeroize(&mut self) {
+        self.bytes.zeroize();
+    }
+}
+impl TrafficSecret {
+    pub(crate) const EMPTY: Self = Self::zero(CIPHER_SUITES[0]);
+    pub(crate) const fn zero(suite: CipherSuite) -> Self {
+        Self {
+            suite,
+            bytes: [0; MAX_HASH_LEN],
+        }
+    }
+    pub fn from_slice(suite: CipherSuite, bytes: &[u8]) -> Self {
+        assert_eq!(bytes.len(), suite.hash_len());
+        let mut secret = Self::zero(suite);
+        secret.bytes[..bytes.len()].copy_from_slice(bytes);
+        secret
+    }
+    pub const fn cipher_suite(&self) -> CipherSuite {
+        self.suite
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.suite.hash_len()]
+    }
+    pub(crate) fn expand(&self, label: &[u8], context: &[u8], out: &mut [u8]) {
+        match self.suite.hash() {
+            Hash::Sha256 => expand_label::<Sha256>(self.as_slice(), label, context, out),
+            #[cfg(sha384)]
+            Hash::Sha384 => expand_label::<Sha384>(self.as_slice(), label, context, out),
+        }
+    }
+    pub(crate) fn derive(&self, label: &[u8], context: &[u8]) -> Self {
+        let mut result = Self::zero(self.suite);
+        self.expand(label, context, &mut result.bytes[..self.suite.hash_len()]);
+        result
+    }
+    pub(crate) fn finished(&self, transcript: &[u8]) -> Self {
+        let mut key = self.derive(b"finished", &[]);
+        let result = match self.suite.hash() {
+            Hash::Sha256 => finished_mac::<Sha256>(self.suite, key.as_slice(), transcript),
+            #[cfg(sha384)]
+            Hash::Sha384 => finished_mac::<Sha384>(self.suite, key.as_slice(), transcript),
+        };
+        key.zeroize();
+        result
+    }
+    /// Derive the next QUIC application traffic secret for this version.
+    pub fn next(&self, version: Version) -> Self {
+        self.derive(
+            match version {
+                Version::V1 => b"quic ku",
+                Version::V2 => b"quicv2 ku",
+            },
+            &[],
+        )
+    }
 }
 
 /// Derive v1 (client, server) Initial secrets from the client's first DCID.
@@ -100,16 +280,69 @@ pub fn next_secret_for_version(version: Version, s: &Secret) -> Secret {
     n
 }
 
+// QUIC's packet cipher is distinct from a negotiated TLS suite. AES-128-GCM
+// must remain available for Initial packets even when TLS suite 0x1301 is disabled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PacketCipher {
+    Aes128Gcm,
+    #[cfg(feature = "aes-256-gcm")]
+    Aes256Gcm,
+    #[cfg(feature = "chacha20-poly1305")]
+    ChaCha20Poly1305,
+}
+
+impl PacketCipher {
+    const fn key_len(self) -> usize {
+        match self {
+            Self::Aes128Gcm => 16,
+            #[cfg(feature = "aes-256-gcm")]
+            Self::Aes256Gcm => 32,
+            #[cfg(feature = "chacha20-poly1305")]
+            Self::ChaCha20Poly1305 => 32,
+        }
+    }
+}
+
+/// AEAD-encrypt `payload` in place and return the detached tag.
+fn aead_seal<A>(key: &[u8], nonce: [u8; 12], aad: &[u8], payload: &mut [u8]) -> [u8; TAG_LEN]
+where
+    A: KeyInit + AeadInOut<NonceSize = U12, TagSize = U16>,
+{
+    A::new_from_slice(key)
+        .expect("key length")
+        .encrypt_inout_detached(&nonce.into(), aad, payload.into())
+        .expect("payload length")
+        .into()
+}
+
+/// AEAD-decrypt `payload` in place, checking the detached `tag`.
+fn aead_open<A>(
+    key: &[u8],
+    nonce: [u8; 12],
+    aad: &[u8],
+    payload: &mut [u8],
+    tag: [u8; TAG_LEN],
+) -> Result<(), DecryptError>
+where
+    A: KeyInit + AeadInOut<NonceSize = U12, TagSize = U16>,
+{
+    A::new_from_slice(key)
+        .expect("key length")
+        .decrypt_inout_detached(&nonce.into(), aad, payload.into(), &tag.into())
+        .map_err(|_| DecryptError)
+}
+
 /// Packet protection keys for one direction.
 #[derive(Clone)]
 pub struct PacketKey {
-    key: [u8; 16],
+    cipher: PacketCipher,
+    key: [u8; MAX_KEY_LEN],
     iv: [u8; 12],
 }
 
 /// Header protection key for one direction.
 #[derive(Clone)]
-pub struct HeaderKey([u8; 16]);
+pub struct HeaderKey([u8; MAX_KEY_LEN], PacketCipher);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecryptError;
@@ -131,24 +364,42 @@ impl PacketKey {
         self.iv.zeroize();
     }
 
+    /// Derive fixed AES-128/SHA-256 keys (including QUIC Initial keys).
     pub fn from_secret(s: &Secret) -> Self {
         Self::from_secret_for_version(Version::V1, s)
     }
 
+    /// Derive fixed AES-128/SHA-256 keys using version-specific labels.
     pub fn from_secret_for_version(version: Version, s: &Secret) -> Self {
-        let mut key = [0u8; 16];
+        Self::derive(version, PacketCipher::Aes128Gcm, |label, out| {
+            hkdf_expand_label(s, label, &[], out);
+        })
+    }
+
+    pub fn from_traffic_secret(version: Version, s: &TrafficSecret) -> Self {
+        Self::derive(version, s.suite.packet_cipher(), |label, out| {
+            s.expand(label, &[], out);
+        })
+    }
+
+    fn derive(version: Version, cipher: PacketCipher, expand: impl Fn(&[u8], &mut [u8])) -> Self {
+        let mut key = [0u8; MAX_KEY_LEN];
         let mut iv = [0u8; 12];
         let label: &[u8] = match version {
             Version::V1 => b"quic key",
             Version::V2 => b"quicv2 key",
         };
-        hkdf_expand_label(s, label, &[], &mut key);
+        expand(label, &mut key[..cipher.key_len()]);
         let label: &[u8] = match version {
             Version::V1 => b"quic iv",
             Version::V2 => b"quicv2 iv",
         };
-        hkdf_expand_label(s, label, &[], &mut iv);
-        Self { key, iv }
+        expand(label, &mut iv);
+        Self { cipher, key, iv }
+    }
+
+    fn key(&self) -> &[u8] {
+        &self.key[..self.cipher.key_len()]
     }
 
     fn nonce(&self, pn: u64) -> [u8; 12] {
@@ -162,12 +413,16 @@ impl PacketKey {
 
     /// Encrypt `payload` in place; returns the 16-byte tag to append.
     pub fn seal(&self, pn: u64, header: &[u8], payload: &mut [u8]) -> [u8; TAG_LEN] {
-        let c = Aes128Gcm::new(&Array(self.key));
-        let n = self.nonce(pn);
-        let tag = c
-            .encrypt_inout_detached(&Nonce::from(n), header, payload.into())
-            .expect("payload length");
-        tag.into()
+        let (key, nonce) = (self.key(), self.nonce(pn));
+        match self.cipher {
+            PacketCipher::Aes128Gcm => aead_seal::<Aes128Gcm>(key, nonce, header, payload),
+            #[cfg(feature = "aes-256-gcm")]
+            PacketCipher::Aes256Gcm => aead_seal::<aes_gcm::Aes256Gcm>(key, nonce, header, payload),
+            #[cfg(feature = "chacha20-poly1305")]
+            PacketCipher::ChaCha20Poly1305 => {
+                aead_seal::<chacha20poly1305::ChaCha20Poly1305>(key, nonce, header, payload)
+            }
+        }
     }
 
     /// Decrypt `payload` (ciphertext without tag) in place.
@@ -178,11 +433,19 @@ impl PacketKey {
         payload: &mut [u8],
         tag: &[u8],
     ) -> Result<(), DecryptError> {
-        let c = Aes128Gcm::new(&Array(self.key));
-        let n = self.nonce(pn);
-        let tag = Tag::try_from(tag).map_err(|_| DecryptError)?;
-        c.decrypt_inout_detached(&Nonce::from(n), header, payload.into(), &tag)
-            .map_err(|_| DecryptError)
+        let (key, nonce) = (self.key(), self.nonce(pn));
+        let tag = tag.try_into().map_err(|_| DecryptError)?;
+        match self.cipher {
+            PacketCipher::Aes128Gcm => aead_open::<Aes128Gcm>(key, nonce, header, payload, tag),
+            #[cfg(feature = "aes-256-gcm")]
+            PacketCipher::Aes256Gcm => {
+                aead_open::<aes_gcm::Aes256Gcm>(key, nonce, header, payload, tag)
+            }
+            #[cfg(feature = "chacha20-poly1305")]
+            PacketCipher::ChaCha20Poly1305 => {
+                aead_open::<chacha20poly1305::ChaCha20Poly1305>(key, nonce, header, payload, tag)
+            }
+        }
     }
 }
 
@@ -191,29 +454,77 @@ impl HeaderKey {
         self.0.zeroize();
     }
 
+    /// Derive fixed AES-128/SHA-256 keys (including QUIC Initial keys).
     pub fn from_secret(s: &Secret) -> Self {
         Self::from_secret_for_version(Version::V1, s)
     }
 
+    /// Derive fixed AES-128/SHA-256 keys using version-specific labels.
     pub fn from_secret_for_version(version: Version, s: &Secret) -> Self {
-        let mut hp = [0u8; 16];
+        Self::derive(version, PacketCipher::Aes128Gcm, |label, out| {
+            hkdf_expand_label(s, label, &[], out);
+        })
+    }
+
+    pub fn from_traffic_secret(version: Version, s: &TrafficSecret) -> Self {
+        Self::derive(version, s.suite.packet_cipher(), |label, out| {
+            s.expand(label, &[], out);
+        })
+    }
+
+    fn derive(version: Version, cipher: PacketCipher, expand: impl Fn(&[u8], &mut [u8])) -> Self {
+        let mut hp = [0u8; MAX_KEY_LEN];
         let label: &[u8] = match version {
             Version::V1 => b"quic hp",
             Version::V2 => b"quicv2 hp",
         };
-        hkdf_expand_label(s, label, &[], &mut hp);
-        Self(hp)
+        expand(label, &mut hp[..cipher.key_len()]);
+        Self(hp, cipher)
     }
     /// First five bytes of the encrypted sample: first-byte mask plus up to four PN bytes.
     pub fn mask(&self, sample: &[u8]) -> [u8; 5] {
-        let c = Aes128::new(&Array(self.0));
-        let mut block = Array([0u8; 16]);
-        block.copy_from_slice(&sample[..SAMPLE_LEN]);
-        c.encrypt_block(&mut block);
-        let mut m = [0u8; 5];
-        m.copy_from_slice(&block[..5]);
-        m
+        let key = &self.0[..self.1.key_len()];
+        match self.1 {
+            PacketCipher::Aes128Gcm => aes_mask::<aes::Aes128>(key, sample),
+            #[cfg(feature = "aes-256-gcm")]
+            PacketCipher::Aes256Gcm => aes_mask::<aes::Aes256>(key, sample),
+            #[cfg(feature = "chacha20-poly1305")]
+            PacketCipher::ChaCha20Poly1305 => chacha20_mask(key, sample),
+        }
     }
+}
+
+/// AES header protection (RFC 9001 §5.4.3): encrypt one sample block.
+fn aes_mask<C: KeyInit + BlockCipherEncrypt>(key: &[u8], sample: &[u8]) -> [u8; 5] {
+    let mut block = Array::default();
+    block.copy_from_slice(&sample[..SAMPLE_LEN]);
+    C::new_from_slice(key)
+        .expect("key length")
+        .encrypt_block(&mut block);
+    block[..5].try_into().unwrap()
+}
+
+/// ChaCha20 header protection (RFC 9001 §5.4.4): one keystream block with
+/// the sample's first four bytes as counter and the rest as nonce.
+#[cfg(feature = "chacha20-poly1305")]
+fn chacha20_mask(key: &[u8], sample: &[u8]) -> [u8; 5] {
+    use chacha20::cipher::{KeyIvInit, StreamCipherCore};
+    // QUIC uses exactly one block, including counter 0xffffffff.
+    // The streaming wrapper rejects the last counter to prevent wrap;
+    // use the block core once, then discard it instead.
+    let counter = u32::from_le_bytes(sample[..4].try_into().unwrap());
+    let mut core =
+        chacha20::ChaChaCore::<chacha20::R20, chacha20::variants::Ietf>::new_from_slices(
+            key,
+            &sample[4..SAMPLE_LEN],
+        )
+        .expect("key and nonce length");
+    core.set_block_pos(counter);
+    let mut block = Array([0u8; 64]);
+    core.write_keystream_block(&mut block);
+    let mask = block[..5].try_into().unwrap();
+    block.as_mut_slice().zeroize();
+    mask
 }
 
 /// Packet + header keys for one direction at one encryption level.
@@ -226,6 +537,13 @@ pub struct DirectionalKeys {
 impl DirectionalKeys {
     pub fn from_secret(s: &Secret) -> Self {
         Self::from_secret_for_version(Version::V1, s)
+    }
+
+    pub fn from_traffic_secret(version: Version, s: &TrafficSecret) -> Self {
+        Self {
+            packet: PacketKey::from_traffic_secret(version, s),
+            header: HeaderKey::from_traffic_secret(version, s),
+        }
     }
 
     pub fn from_secret_for_version(version: Version, s: &Secret) -> Self {
@@ -266,11 +584,7 @@ pub fn retry_tag_for_version(
         Version::V1 => (RETRY_KEY_V1, RETRY_NONCE_V1),
         Version::V2 => (RETRY_KEY_V2, RETRY_NONCE_V2),
     };
-    let c = Aes128Gcm::new(&Array(key));
-    let tag = c
-        .encrypt_inout_detached(&Nonce::from(nonce), &aad[..total], (&mut [][..]).into())
-        .expect("empty payload");
-    Some(tag.into())
+    Some(aead_seal::<Aes128Gcm>(&key, nonce, &aad[..total], &mut []))
 }
 
 /// Constant-time equality for secrets (tokens, tags). Lengths are public.
@@ -289,6 +603,203 @@ mod tests {
         hex::decode(s.replace(char::is_whitespace, "")).unwrap()
     }
 
+    // Independent Python/OpenSSL-derived vectors: HKDF, AEAD, HP and key updates.
+    // Both QUIC versions use different labels; use a maximum counter for ChaCha HP.
+    #[test]
+    fn aes128gcmsha256_packet_vectors() {
+        let secret: Secret = h("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+            .try_into()
+            .unwrap();
+        let keys = DirectionalKeys::from_secret_for_version(Version::V1, &secret);
+        #[cfg(feature = "aes-128-gcm")]
+        {
+            let negotiated = TrafficSecret::from_slice(CipherSuite::Aes128GcmSha256, &secret);
+            let tls_keys = DirectionalKeys::from_traffic_secret(Version::V1, &negotiated);
+            assert_eq!(tls_keys.packet.key, keys.packet.key);
+            assert_eq!(tls_keys.packet.iv, keys.packet.iv);
+            assert_eq!(tls_keys.header.0, keys.header.0);
+        }
+        let mut payload = *b"packet payload";
+        let tag = keys.packet.seal(12345, b"header", &mut payload);
+        assert_eq!(payload.as_slice(), h("c6883623be6f1fd2a13a4390706d"));
+        assert_eq!(tag.as_slice(), h("3833f82d08018f2ecd6ce4b51620e8e8"));
+        assert_eq!(
+            keys.header
+                .mask(&h("ffffffff0102030405060708090a0b0c"))
+                .as_slice(),
+            h("050bac8bf7").as_slice()
+        );
+        assert_eq!(
+            next_secret_for_version(Version::V1, &secret).as_slice(),
+            h("6a4ca349a77d8643fc3d19b944d2c3de71cfc6727dff1962e00a30a6c5f4a7cd")
+        );
+        keys.packet
+            .open(12345, b"header", &mut payload, &tag)
+            .unwrap();
+        assert_eq!(&payload, b"packet payload");
+        let mut bad = tag;
+        bad[0] ^= 1;
+        assert!(
+            keys.packet
+                .open(12345, b"header", &mut payload, &bad)
+                .is_err()
+        );
+        let keys = DirectionalKeys::from_secret_for_version(Version::V2, &secret);
+        let mut payload = *b"packet payload";
+        let tag = keys.packet.seal(12345, b"header", &mut payload);
+        assert_eq!(payload.as_slice(), h("9999fff455abb84ca03f6ccbe9b7"));
+        assert_eq!(tag.as_slice(), h("44d8264e1accb373740bb612074b782c"));
+        assert_eq!(
+            keys.header
+                .mask(&h("ffffffff0102030405060708090a0b0c"))
+                .as_slice(),
+            h("1cc215dcbd").as_slice()
+        );
+        assert_eq!(
+            next_secret_for_version(Version::V2, &secret).as_slice(),
+            h("48d47d0f9ab5b339758d7e26751d9425e1d81b7d4c216f71894f383fc9b246e9")
+        );
+        keys.packet
+            .open(12345, b"header", &mut payload, &tag)
+            .unwrap();
+        assert_eq!(&payload, b"packet payload");
+        let mut bad = tag;
+        bad[0] ^= 1;
+        assert!(
+            keys.packet
+                .open(12345, b"header", &mut payload, &bad)
+                .is_err()
+        );
+    }
+
+    #[cfg(feature = "aes-256-gcm")]
+    #[test]
+    fn aes256gcmsha384_packet_vectors() {
+        let secret = TrafficSecret::from_slice(
+            CipherSuite::Aes256GcmSha384,
+            &h(
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+            ),
+        );
+        let keys = DirectionalKeys::from_traffic_secret(Version::V1, &secret);
+        let mut payload = *b"packet payload";
+        let tag = keys.packet.seal(12345, b"header", &mut payload);
+        assert_eq!(payload.as_slice(), h("644aa7a819ab53e06a9445a753d9"));
+        assert_eq!(tag.as_slice(), h("4cc07ebafdcf636c76461b1c051b6a79"));
+        assert_eq!(
+            keys.header
+                .mask(&h("ffffffff0102030405060708090a0b0c"))
+                .as_slice(),
+            h("bc84c9cee7").as_slice()
+        );
+        assert_eq!(
+            secret.next(Version::V1).as_slice(),
+            h(
+                "d21f524277390ba96b86484d9c687f850f1e4d1f997033bba06051129179a762a94067d065f3f715e83d65a7bf8c79b9"
+            )
+        );
+        keys.packet
+            .open(12345, b"header", &mut payload, &tag)
+            .unwrap();
+        assert_eq!(&payload, b"packet payload");
+        let mut bad = tag;
+        bad[0] ^= 1;
+        assert!(
+            keys.packet
+                .open(12345, b"header", &mut payload, &bad)
+                .is_err()
+        );
+        let keys = DirectionalKeys::from_traffic_secret(Version::V2, &secret);
+        let mut payload = *b"packet payload";
+        let tag = keys.packet.seal(12345, b"header", &mut payload);
+        assert_eq!(payload.as_slice(), h("6ff038b60e310ab89fcd9e9cebff"));
+        assert_eq!(tag.as_slice(), h("94a23060e50921552bdd315cefee2cf1"));
+        assert_eq!(
+            keys.header
+                .mask(&h("ffffffff0102030405060708090a0b0c"))
+                .as_slice(),
+            h("89719b14e7").as_slice()
+        );
+        assert_eq!(
+            secret.next(Version::V2).as_slice(),
+            h(
+                "5d745f2979be4db8e0cee23c76e261c7dd642f4181be807cef5b222c3d249eea8aef3941a4bb072775e4cf0bf1eae44c"
+            )
+        );
+        keys.packet
+            .open(12345, b"header", &mut payload, &tag)
+            .unwrap();
+        assert_eq!(&payload, b"packet payload");
+        let mut bad = tag;
+        bad[0] ^= 1;
+        assert!(
+            keys.packet
+                .open(12345, b"header", &mut payload, &bad)
+                .is_err()
+        );
+    }
+
+    #[cfg(feature = "chacha20-poly1305")]
+    #[test]
+    fn chacha20poly1305sha256_packet_vectors() {
+        let secret = TrafficSecret::from_slice(
+            CipherSuite::ChaCha20Poly1305Sha256,
+            &h("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"),
+        );
+        let keys = DirectionalKeys::from_traffic_secret(Version::V1, &secret);
+        let mut payload = *b"packet payload";
+        let tag = keys.packet.seal(12345, b"header", &mut payload);
+        assert_eq!(payload.as_slice(), h("9d8aacbc0364a07b47efef911de3"));
+        assert_eq!(tag.as_slice(), h("7ceaee64235609d0db3d7013b18200eb"));
+        assert_eq!(
+            keys.header
+                .mask(&h("ffffffff0102030405060708090a0b0c"))
+                .as_slice(),
+            h("79d0e7900c").as_slice()
+        );
+        assert_eq!(
+            secret.next(Version::V1).as_slice(),
+            h("6a4ca349a77d8643fc3d19b944d2c3de71cfc6727dff1962e00a30a6c5f4a7cd")
+        );
+        keys.packet
+            .open(12345, b"header", &mut payload, &tag)
+            .unwrap();
+        assert_eq!(&payload, b"packet payload");
+        let mut bad = tag;
+        bad[0] ^= 1;
+        assert!(
+            keys.packet
+                .open(12345, b"header", &mut payload, &bad)
+                .is_err()
+        );
+        let keys = DirectionalKeys::from_traffic_secret(Version::V2, &secret);
+        let mut payload = *b"packet payload";
+        let tag = keys.packet.seal(12345, b"header", &mut payload);
+        assert_eq!(payload.as_slice(), h("c9f670db186bf6bfa3e43fc0f818"));
+        assert_eq!(tag.as_slice(), h("4ec7e5eddbcb9944e717dddf13454b47"));
+        assert_eq!(
+            keys.header
+                .mask(&h("ffffffff0102030405060708090a0b0c"))
+                .as_slice(),
+            h("1efb9ca1fa").as_slice()
+        );
+        assert_eq!(
+            secret.next(Version::V2).as_slice(),
+            h("48d47d0f9ab5b339758d7e26751d9425e1d81b7d4c216f71894f383fc9b246e9")
+        );
+        keys.packet
+            .open(12345, b"header", &mut payload, &tag)
+            .unwrap();
+        assert_eq!(&payload, b"packet payload");
+        let mut bad = tag;
+        bad[0] ^= 1;
+        assert!(
+            keys.packet
+                .open(12345, b"header", &mut payload, &bad)
+                .is_err()
+        );
+    }
+
     #[test]
     fn rfc9369_initial_keys() {
         let (c, s) = initial_secrets_for_version(Version::V2, &h("8394c8f03e515708"));
@@ -302,18 +813,24 @@ mod tests {
         );
         let ck = DirectionalKeys::from_secret_for_version(Version::V2, &c);
         assert_eq!(
-            ck.packet.key.to_vec(),
+            ck.packet.key[..16].to_vec(),
             h("8b1a0bc121284290a29e0971b5cd045d")
         );
         assert_eq!(ck.packet.iv.to_vec(), h("91f73e2351d8fa91660e909f"));
-        assert_eq!(ck.header.0.to_vec(), h("45b95e15235d6f45a6b19cbcb0294ba9"));
+        assert_eq!(
+            ck.header.0[..16].to_vec(),
+            h("45b95e15235d6f45a6b19cbcb0294ba9")
+        );
         let sk = DirectionalKeys::from_secret_for_version(Version::V2, &s);
         assert_eq!(
-            sk.packet.key.to_vec(),
+            sk.packet.key[..16].to_vec(),
             h("82db637861d55e1d011f19ea71d5d2a7")
         );
         assert_eq!(sk.packet.iv.to_vec(), h("dd13c276499c0249d3310652"));
-        assert_eq!(sk.header.0.to_vec(), h("edf6d05c83121201b436e16877593c3a"));
+        assert_eq!(
+            sk.header.0[..16].to_vec(),
+            h("edf6d05c83121201b436e16877593c3a")
+        );
     }
 
     #[test]
@@ -380,18 +897,24 @@ mod tests {
         );
         let ck = DirectionalKeys::from_secret(&c);
         assert_eq!(
-            ck.packet.key.to_vec(),
+            ck.packet.key[..16].to_vec(),
             h("1f369613dd76d5467730efcbe3b1a22d")
         );
         assert_eq!(ck.packet.iv.to_vec(), h("fa044b2f42a3fd3b46fb255c"));
-        assert_eq!(ck.header.0.to_vec(), h("9f50449e04a0e810283a1e9933adedd2"));
+        assert_eq!(
+            ck.header.0[..16].to_vec(),
+            h("9f50449e04a0e810283a1e9933adedd2")
+        );
         let sk = DirectionalKeys::from_secret(&s);
         assert_eq!(
-            sk.packet.key.to_vec(),
+            sk.packet.key[..16].to_vec(),
             h("cf3a5331653c364c88f0f379b6067e37")
         );
         assert_eq!(sk.packet.iv.to_vec(), h("0ac1493ca1905853b0bba03e"));
-        assert_eq!(sk.header.0.to_vec(), h("c206b8d9b9f0f37644430b490eeaa314"));
+        assert_eq!(
+            sk.header.0[..16].to_vec(),
+            h("c206b8d9b9f0f37644430b490eeaa314")
+        );
     }
 
     #[test]

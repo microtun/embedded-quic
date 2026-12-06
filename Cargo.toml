@@ -12,6 +12,7 @@ categories = ["embedded", "network-programming", "no-std"]
 include = [
     "/Cargo.toml",
     "/Cargo.lock",
+    "/build.rs",
     "/README.md",
     "/LICENSE-MIT",
     "/LICENSE-APACHE",
@@ -25,28 +26,69 @@ include = [
 all-features = true
 
 [features]
-default = []
-curve25519 = ["dep:curve25519-dalek"]
+# Post-quantum by default.
+default = ["x25519mlkem768", "ml-dsa-44", "chacha20-poly1305"]
 # Prefer allocator-backed collections over the fixed-capacity fallback.
-alloc = []
+alloc = ["ml-kem?/alloc", "ml-dsa?/alloc"]
+
+# Key exchange algorithms (independently selectable).
+secp256r1 = ["dep:p256", "p256/ecdh", "p256/arithmetic"]
+secp384r1 = ["dep:p384", "p384/ecdh", "p384/arithmetic"]
+x25519 = ["dep:curve25519-dalek"]
+
+# Hybrid post-quantum key exchange algorithms combining classical and ML-KEM.
+secp256r1mlkem768 = ["dep:p256", "p256/ecdh", "p256/arithmetic", "dep:ml-kem"]
+secp384r1mlkem1024 = ["dep:p384", "p384/ecdh", "p384/arithmetic", "dep:ml-kem"]
+x25519mlkem768 = ["dep:curve25519-dalek", "dep:ml-kem"]
+
+# Standalone ML-KEM key exchange (draft-ietf-tls-mlkem-11).
+ml-kem-768 = ["dep:ml-kem"]
+ml-kem-1024 = ["dep:ml-kem"]
+
+# Authentication algorithms (independently selectable).
+ecdsa-p256 = ["dep:p256", "p256/ecdsa", "p256/arithmetic"]
+ecdsa-p384 = ["dep:p384", "p384/ecdsa", "p384/arithmetic"]
+ed25519 = ["dep:ed25519-dalek"]
+
+# Post-quantum authentication algorithms.
+ml-dsa-44 = ["dep:ml-dsa"]
+ml-dsa-65 = ["dep:ml-dsa"]
+ml-dsa-87 = ["dep:ml-dsa"]
+
+# Symmetric encryption algorithms (independently selectable).
+# QUIC Initial and Retry always require AES-128-GCM.
+aes-128-gcm = []
+aes-256-gcm = []
+chacha20-poly1305 = ["dep:chacha20", "dep:chacha20poly1305"]
 
 [dependencies]
-heapless = { version = "0.9.3", default-features = false }
-curve25519-dalek = { version = "4.1.3", default-features = false, features = ["zeroize"], optional = true }
+heapless = { version = "0.9.4", default-features = false }
+curve25519-dalek = { version = "5.1", default-features = false, features = ["zeroize"], optional = true }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"], optional = true }
 aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
+chacha20 = { version = "0.10", default-features = false, features = ["cipher", "zeroize"], optional = true }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"], optional = true }
 aes = { version = "0.9", default-features = false }
 sha2 = { version = "0.11", default-features = false }
 zeroize = { version = "1", default-features = false }
 hkdf = { version = "0.13", default-features = false }
 hmac = { version = "0.13", default-features = false }
-p256 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh", "arithmetic"] }
+p256 = { version = "0.14", default-features = false, optional = true }
+p384 = { version = "0.14", default-features = false, optional = true }
 subtle = { version = "2.6", default-features = false }
+ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize", "hazmat"], optional = true }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["zeroize"], optional = true }
+
+[build-dependencies]
+cfg_aliases = "0.2.1"
 
 [dev-dependencies]
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+# Tests mix aws-lc-rs post-quantum groups into the ring provider.
+rustls = { version = "0.23", default-features = false, features = ["ring", "aws_lc_rs", "std", "logging"] }
 tokio = { version = "1", features = ["full"] }
 p256 = { version = "0.14", features = ["pkcs8", "alloc", "ecdsa", "ecdh", "arithmetic"] }
+p384 = { version = "0.14", default-features = false, features = ["pkcs8", "alloc", "ecdsa", "arithmetic"] }
 rand = "0.8"
 hex = "0.4"
 
@@ -61,3 +103,37 @@ required-features = ["alloc"]
 opt-level = "s"
 lto = true
 codegen-units = 1
+
+# Public-key crypto is slow unoptimized; keep this crate's debug test runs
+# fast. Debug assertions and overflow checks stay on. Profile settings do not
+# apply to dependents.
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.ml-kem]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.p256]
+opt-level = 3
+[profile.dev.package.p384]
+opt-level = 3
+[profile.dev.package.primefield]
+opt-level = 3
+[profile.dev.package.primeorder]
+opt-level = 3
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+[profile.dev.package.elliptic-curve]
+opt-level = 3
+[profile.dev.package.ecdsa]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
