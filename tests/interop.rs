@@ -224,10 +224,9 @@ impl ClientCertVerifier for PinnedRpk {
 }
 
 fn initial_suite() -> rustls::quic::Suite {
-    match rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256 {
-        rustls::SupportedCipherSuite::Tls13(suite) => suite.quic_suite().unwrap(),
-        _ => unreachable!(),
-    }
+    let rustls::SupportedCipherSuite::Tls13(suite) =
+        rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
+    suite.quic_suite().unwrap()
 }
 
 fn quinn_server_config(
@@ -890,6 +889,12 @@ fn server_rejects_x25519_only_client() {
     reject_single_group_client(rustls::crypto::ring::kx_group::X25519);
 }
 
+#[cfg(any(
+    not(feature = "secp256r1"),
+    not(feature = "secp256r1mlkem768"),
+    not(feature = "secp384r1"),
+    not(feature = "x25519"),
+))]
 fn reject_single_group_client(group: &'static dyn rustls::crypto::SupportedKxGroup) {
     let p = CryptoProvider {
         kx_groups: vec![group],

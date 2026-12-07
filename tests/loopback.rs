@@ -480,6 +480,23 @@ fn connection_size() {
     );
 }
 
+fn established_cwnd<const S: usize, const B: usize, const P: usize, const M: usize>(
+    p: &mut TunedPair<S, B, P, M>,
+) -> u64 {
+    p.run_until(5000, |p| {
+        p.client.is_handshake_confirmed() && p.server.is_handshake_confirmed()
+    });
+    // Drain post-handshake control traffic and delayed ACKs before measuring.
+    // This advances the loopback's simulated clock, not wall-clock time.
+    let settle_at = p.now.add_us(100_000);
+    p.run_until(5000, |p| {
+        p.now >= settle_at
+            && p.client.stats().bytes_in_flight == 0
+            && p.server.stats().bytes_in_flight == 0
+    });
+    p.client.stats().cwnd
+}
+
 #[test]
 fn congestion_window_grows_only_when_used() {
     // INITIAL_WINDOW for a 1200-byte datagram (RFC 9002 §7.2).
@@ -487,11 +504,16 @@ fn congestion_window_grows_only_when_used() {
     // A 2 KiB stream send buffer keeps the sender far below the window.
     let (c, s, _, _) = configs(false);
     let mut p = Pair::new(c, s);
-    transfer(&mut p, 200_000);
     assert_eq!(p.client.stats().cwnd, INITIAL_WINDOW);
+    // TLS CRYPTO traffic can already have grown the congestion window.
+    let baseline = established_cwnd(&mut p);
+    transfer(&mut p, 200_000);
+    assert_eq!(p.client.stats().cwnd, baseline);
     // With a large send buffer the window itself is the limit and grows.
     let (c, s, _, _) = configs(false);
     let mut p = TunedPair::<4, 65536, 48, 8192>::new(c, s);
+    let baseline = established_cwnd(&mut p);
     transfer(&mut p, 200_000);
+    assert!(p.client.stats().cwnd > baseline);
     assert!(p.client.stats().cwnd > 4 * INITIAL_WINDOW);
 }
