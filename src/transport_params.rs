@@ -33,6 +33,7 @@ mod id {
     pub const INITIAL_SCID: u64 = 0x0f;
     pub const RETRY_SCID: u64 = 0x10;
     pub const VERSION_INFORMATION: u64 = 0x11; // RFC 9368 §10.1
+    pub const MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20; // RFC 9221 §3
 }
 
 /// RFC 9368 version information. Only the locally supported available versions
@@ -77,6 +78,9 @@ pub struct TransportParams {
     pub initial_scid: Option<ConnectionId>,
     pub retry_scid: Option<ConnectionId>,
     pub version_information: Option<VersionInformation>,
+    /// Largest DATAGRAM frame accepted, in bytes (RFC 9221 §3); 0 means
+    /// DATAGRAM frames are not supported.
+    pub max_datagram_frame_size: u64,
 }
 
 impl TransportParams {
@@ -99,6 +103,7 @@ impl TransportParams {
         initial_scid: None,
         retry_scid: None,
         version_information: None,
+        max_datagram_frame_size: 0,
     };
 
     pub fn encode(&self, w: &mut Writer) -> Result<(), BufferFull> {
@@ -180,6 +185,9 @@ impl TransportParams {
             if v.available_v2 {
                 w.u32(VERSION_2)?;
             }
+        }
+        if self.max_datagram_frame_size != 0 {
+            int(w, id::MAX_DATAGRAM_FRAME_SIZE, self.max_datagram_frame_size)?;
         }
         Ok(())
     }
@@ -336,6 +344,7 @@ impl TransportParams {
                     }
                     p.version_information = Some(info);
                 }
+                id::MAX_DATAGRAM_FRAME_SIZE => p.max_datagram_frame_size = int()?,
                 _ => {} // unknown / GREASE: ignore
             }
         }
@@ -454,6 +463,7 @@ mod tests {
         p.initial_max_data = 1 << 20;
         p.initial_max_streams_bidi = 4;
         p.disable_active_migration = true;
+        p.max_datagram_frame_size = 1200;
         let mut b = [0u8; 256];
         let mut w = Writer::new(&mut b);
         p.encode(&mut w).unwrap();
@@ -461,5 +471,33 @@ mod tests {
         let q = TransportParams::decode(&b[..n], true).unwrap();
         assert_eq!(p, q);
         assert!(TransportParams::decode(&b[..n], false).is_err());
+    }
+
+    #[test]
+    fn max_datagram_frame_size() {
+        // Absent means 0 (unsupported); an explicit 0 is accepted and also
+        // means unsupported. Duplicates are rejected like any parameter.
+        let base = [0x0f, 0x00];
+        let p = TransportParams::decode(&base, false).unwrap();
+        assert_eq!(p.max_datagram_frame_size, 0);
+        let mut buf = [0u8; 16];
+        buf[..2].copy_from_slice(&base);
+        for (value, expected) in [
+            (&[0x20, 0x01, 0x00][..], Ok(0)),
+            (&[0x20, 0x02, 0x44, 0xb0], Ok(1200)),
+        ] {
+            buf[2..2 + value.len()].copy_from_slice(value);
+            let got = TransportParams::decode(&buf[..2 + value.len()], false)
+                .map(|p| p.max_datagram_frame_size)
+                .map_err(|e| e.code);
+            assert_eq!(got, expected);
+        }
+        let dup = [0x0f, 0x00, 0x20, 0x01, 0x01, 0x20, 0x01, 0x01];
+        assert_eq!(
+            TransportParams::decode(&dup, false).unwrap_err().reason,
+            "duplicate parameter"
+        );
+        let bad = [0x0f, 0x00, 0x20, 0x02, 0x01];
+        assert!(TransportParams::decode(&bad, false).is_err());
     }
 }

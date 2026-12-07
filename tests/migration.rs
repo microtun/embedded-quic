@@ -1,5 +1,7 @@
 //! In-memory network: an address is a socket/NAT binding. Dropped datagrams
 //! simulate a retired interface, loss or a spoofed source.
+
+// These tests authenticate the server with a raw public key.
 mod common;
 use common::*;
 use embedded_quic::*;

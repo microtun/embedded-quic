@@ -1,3 +1,5 @@
+//! Loopback handshakes and streams over raw public keys.
+
 mod common;
 use common::*;
 use embedded_quic::*;
@@ -39,8 +41,8 @@ fn configs_with(mutual: bool, version: Version, server: KeyKind, client: KeyKind
     (leak(c), leak(s), sid.spki_sha256(), cid.spki_sha256())
 }
 
-fn drain<const S: usize, const B: usize, const P: usize, const M: usize>(
-    c: &mut Connection<'_, S, B, P, M>,
+fn drain<const S: usize, const B: usize, const P: usize>(
+    c: &mut Connection<'_, S, B, P>,
 ) -> Vec<Event> {
     let mut v = vec![];
     while let Some(e) = c.poll_event() {
@@ -63,22 +65,26 @@ fn handshake_server_auth() {
     assert!(drain(&mut p.server).contains(&Event::Connected));
 }
 
+/// Keep same-algorithm and cyclic mixed-algorithm pairings in the fast suite.
 #[test]
-fn handshake_mutual_auth() {
-    let (c, s, spk, cpk) = configs(true);
-    let mut p = Pair::new(c, s);
-    p.run_until(2000, |p| {
-        p.client.is_handshake_confirmed() && p.server.is_established()
-    });
-    assert_eq!(p.client.peer_spki_sha256(), Some(&spk));
-    assert_eq!(p.server.peer_spki_sha256(), Some(&cpk));
+fn handshake_mutual_auth_representative_key_type_pairs() {
+    handshake_mutual_auth_key_type_pairs(false);
 }
 
-/// Every pairing of enabled key types, in both roles.
+/// The remaining mixed pairings, run by the extended CI step.
 #[test]
-fn handshake_mutual_auth_all_key_type_pairs() {
-    for &server in KEY_KINDS {
-        for &client in KEY_KINDS {
+#[ignore = "extended authentication matrix"]
+fn handshake_mutual_auth_remaining_key_type_pairs() {
+    handshake_mutual_auth_key_type_pairs(true);
+}
+
+fn handshake_mutual_auth_key_type_pairs(extended: bool) {
+    for (i, &server) in KEY_KINDS.iter().enumerate() {
+        for (j, &client) in KEY_KINDS.iter().enumerate() {
+            let representative = i == j || j == (i + 1) % KEY_KINDS.len();
+            if representative == extended {
+                continue;
+            }
             let (c, s, spk, cpk) = configs_with(true, Version::V1, server, client);
             let mut p = Pair::new(c, s);
             p.run_until(2000, |p| {
@@ -98,126 +104,72 @@ fn handshake_mutual_auth_all_key_type_pairs() {
     }
 }
 
-#[cfg(feature = "ml-dsa-44")]
+#[cfg(any(feature = "ml-dsa-44", feature = "ml-dsa-65", feature = "ml-dsa-87"))]
 #[test]
-fn ml_dsa_44_handshake_with_loss() {
-    for version in [Version::V1, Version::V2] {
-        let (c, s, spk, cpk) = configs_with(true, version, KeyKind::MlDsa44, KeyKind::MlDsa44);
-        let mut p = Pair::new(c, s);
-        let mut server_packets = 0;
-        p.drop = Box::new(move |from_client, _| {
-            if !from_client {
-                server_packets += 1;
-                return server_packets == 2;
-            }
-            false
-        });
-        p.run_until(60_000, |p| {
-            p.client.is_handshake_confirmed() && p.server.is_established()
-        });
-        assert_eq!(p.client.peer_spki_sha256(), Some(&spk));
-        assert_eq!(p.server.peer_spki_sha256(), Some(&cpk));
+fn ml_dsa_handshakes_with_loss() {
+    let kinds = [
+        #[cfg(feature = "ml-dsa-44")]
+        KeyKind::MlDsa44,
+        #[cfg(feature = "ml-dsa-65")]
+        KeyKind::MlDsa65,
+        #[cfg(feature = "ml-dsa-87")]
+        KeyKind::MlDsa87,
+    ];
+    for kind in kinds {
+        for version in [Version::V1, Version::V2] {
+            let (c, s, spk, cpk) = configs_with(true, version, kind, kind);
+            let mut p = Pair::new(c, s);
+            let mut server_packets = 0;
+            p.drop = Box::new(move |from_client, _| {
+                if !from_client {
+                    server_packets += 1;
+                    return server_packets == 2;
+                }
+                false
+            });
+            p.run_until(60_000, |p| {
+                p.client.is_handshake_confirmed() && p.server.is_established()
+            });
+            assert_eq!(
+                p.client.peer_spki_sha256(),
+                Some(&spk),
+                "{kind:?}/{version:?}"
+            );
+            assert_eq!(
+                p.server.peer_spki_sha256(),
+                Some(&cpk),
+                "{kind:?}/{version:?}"
+            );
+        }
     }
 }
 
-#[cfg(feature = "ml-dsa-65")]
 #[test]
-fn ml_dsa_65_handshake_with_loss() {
-    for version in [Version::V1, Version::V2] {
-        let (c, s, spk, cpk) = configs_with(true, version, KeyKind::MlDsa65, KeyKind::MlDsa65);
-        let mut p = Pair::new(c, s);
-        let mut server_packets = 0;
-        p.drop = Box::new(move |from_client, _| {
-            if !from_client {
-                server_packets += 1;
-                return server_packets == 2;
-            }
-            false
+fn wrong_pin_rejected_for_all_key_types() {
+    for &kind in KEY_KINDS {
+        let (_, s, spk, _) = configs_with(false, Version::V1, kind, kind);
+        let mut wrong_pin = spk;
+        wrong_pin[0] ^= 1;
+        let mut c = Config::new(s.alpn);
+        c.peer_auth = PeerAuth::Pinned(leak([wrong_pin]));
+        let mut p = Pair::new(leak(c), s);
+        p.run_until(5000, |p| {
+            p.client.close_reason().is_some() && p.server.close_reason().is_some()
         });
-        p.run_until(60_000, |p| {
-            p.client.is_handshake_confirmed() && p.server.is_established()
-        });
-        assert_eq!(p.client.peer_spki_sha256(), Some(&spk));
-        assert_eq!(p.server.peer_spki_sha256(), Some(&cpk));
+        assert!(
+            matches!(p.client.close_reason(), Some(CloseReason::LocalError(e)) if e.code == 0x12a),
+            "{kind:?}: {:?}",
+            p.client.close_reason()
+        );
+        assert_eq!(
+            p.server.close_reason(),
+            Some(CloseReason::Peer {
+                app: false,
+                code: 0x12a
+            }),
+            "{kind:?}"
+        );
     }
-}
-
-#[cfg(feature = "ml-dsa-87")]
-#[test]
-fn ml_dsa_87_handshake_with_loss() {
-    for version in [Version::V1, Version::V2] {
-        let (c, s, spk, cpk) = configs_with(true, version, KeyKind::MlDsa87, KeyKind::MlDsa87);
-        let mut p = Pair::new(c, s);
-        let mut server_packets = 0;
-        p.drop = Box::new(move |from_client, _| {
-            if !from_client {
-                server_packets += 1;
-                return server_packets == 2;
-            }
-            false
-        });
-        p.run_until(60_000, |p| {
-            p.client.is_handshake_confirmed() && p.server.is_established()
-        });
-        assert_eq!(p.client.peer_spki_sha256(), Some(&spk));
-        assert_eq!(p.server.peer_spki_sha256(), Some(&cpk));
-    }
-}
-
-#[cfg(feature = "ml-dsa-44")]
-#[test]
-fn ml_dsa_44_wrong_pin_rejected() {
-    let (c, s, _, _) = configs_with(false, Version::V1, KeyKind::MlDsa44, KeyKind::MlDsa44);
-    let mut bad = Config::new(c.alpn);
-    bad.peer_auth = PeerAuth::Pinned(leak([[0; 32]]));
-    let mut p = Pair::new(leak(bad), s);
-    p.run_until(5000, |p| p.client.close_reason().is_some());
-    assert!(matches!(p.client.close_reason(), Some(CloseReason::LocalError(e)) if e.code == 0x12a));
-}
-
-#[cfg(feature = "ml-dsa-65")]
-#[test]
-fn ml_dsa_65_wrong_pin_rejected() {
-    let (c, s, _, _) = configs_with(false, Version::V1, KeyKind::MlDsa65, KeyKind::MlDsa65);
-    let mut bad = Config::new(c.alpn);
-    bad.peer_auth = PeerAuth::Pinned(leak([[0; 32]]));
-    let mut p = Pair::new(leak(bad), s);
-    p.run_until(5000, |p| p.client.close_reason().is_some());
-    assert!(matches!(p.client.close_reason(), Some(CloseReason::LocalError(e)) if e.code == 0x12a));
-}
-
-#[cfg(feature = "ml-dsa-87")]
-#[test]
-fn ml_dsa_87_wrong_pin_rejected() {
-    let (c, s, _, _) = configs_with(false, Version::V1, KeyKind::MlDsa87, KeyKind::MlDsa87);
-    let mut bad = Config::new(c.alpn);
-    bad.peer_auth = PeerAuth::Pinned(leak([[0; 32]]));
-    let mut p = Pair::new(leak(bad), s);
-    p.run_until(5000, |p| p.client.close_reason().is_some());
-    assert!(matches!(p.client.close_reason(), Some(CloseReason::LocalError(e)) if e.code == 0x12a));
-}
-
-#[test]
-fn wrong_pin_rejected() {
-    let (_, s, _, _) = configs(false);
-    let other = leak([identity().spki_sha256()]);
-    let alpn: &'static [&'static [u8]] = leak([b"test".as_slice()]);
-    let mut c = Config::new(alpn);
-    c.peer_auth = PeerAuth::Pinned(other);
-    let mut p = Pair::new(leak(c), s);
-    p.run_until(5000, |p| {
-        p.client.close_reason().is_some() && p.server.close_reason().is_some()
-    });
-    assert!(
-        matches!(p.client.close_reason(), Some(CloseReason::LocalError(e)) if e.code == 0x100 + 42)
-    );
-    assert!(matches!(
-        p.server.close_reason(),
-        Some(CloseReason::Peer {
-            app: false,
-            code: 0x12a
-        })
-    ));
 }
 
 #[test]
@@ -227,11 +179,25 @@ fn mutual_auth_missing_client_key() {
     let mut c = Config::new(alpn);
     c.peer_auth = PeerAuth::Pinned(leak([spk]));
     let mut p = Pair::new(leak(c), s);
-    p.run_until(5000, |p| p.client.close_reason().is_some());
+    p.run_until(5000, |p| {
+        p.client.close_reason().is_some() && p.server.close_reason().is_some()
+    });
+    assert!(matches!(
+        p.server.close_reason(),
+        Some(CloseReason::LocalError(e))
+            if e.code == 0x174 && e.reason == "tls: client cannot send a raw public key"
+    ));
+    assert_eq!(
+        p.client.close_reason(),
+        Some(CloseReason::Peer {
+            app: false,
+            code: 0x174
+        })
+    );
 }
 
-fn transfer<const S: usize, const B: usize, const P: usize, const M: usize>(
-    p: &mut TunedPair<S, B, P, M>,
+fn transfer<const S: usize, const B: usize, const P: usize>(
+    p: &mut TunedPair<S, B, P>,
     size: usize,
 ) {
     p.run_until(5000, |p| {
@@ -244,6 +210,7 @@ fn transfer<const S: usize, const B: usize, const P: usize, const M: usize>(
     let mut sent = 0;
     let mut got = Vec::new();
     let mut echoed = Vec::new();
+    let mut received_echo = Vec::new();
     let mut server_fin = false;
     let mut client_fin = false;
     let mut server_stream = None;
@@ -276,14 +243,17 @@ fn transfer<const S: usize, const B: usize, const P: usize, const M: usize>(
             }
         }
         drain(&mut p.client);
-        let mut b = [0u8; 200];
+        // Force partial reads even for the short echo.
+        let mut b = [0u8; 17];
         if let Ok((n, fin)) = p.client.stream_read(id, &mut b) {
-            assert_eq!(&b[..n], &echoed[..n]);
+            received_echo.extend_from_slice(&b[..n]);
             client_fin = fin;
         }
         client_fin
     });
     assert_eq!(got, data);
+    let expected_echo: Vec<_> = data.iter().rev().take(100).copied().collect();
+    assert_eq!(received_echo, expected_echo);
 }
 
 #[test]
@@ -330,12 +300,12 @@ fn tuned_stream_transfer_with_loss() {
     c.max_remote_bidi_streams = 0;
     let c = leak(c);
     // Small normal tracking table and an odd-sized ring exercise both knobs.
-    let mut compact = TunedPair::<1, 1025, 20, { bitmap_bytes(1025) }>::new(c, s);
+    let mut compact = TunedPair::<1, 1025, 20>::new(c, s);
     compact.drop = Box::new(|_, i| i % 13 == 0);
     transfer(&mut compact, 30_000);
 
     // Larger buffers and packet table are not constrained by the old defaults.
-    let mut wide = TunedPair::<1, 16384, 80, { bitmap_bytes(16384) }>::new(c, s);
+    let mut wide = TunedPair::<1, 16384, 80>::new(c, s);
     wide.drop = Box::new(|_, i| i % 13 == 0);
     transfer(&mut wide, 100_000);
 }
@@ -365,33 +335,70 @@ fn v2_key_update() {
 fn key_update_for_version(version: Version) {
     let (c, s, _, _) = configs_for_version(false, version);
     let mut p = Pair::new(c, s);
-    p.run_until(2000, |p| p.client.is_handshake_confirmed());
+    p.run_until(2000, |p| {
+        p.client.is_handshake_confirmed() && p.server.is_handshake_confirmed()
+    });
+    let client_updates = p.client.stats().key_updates;
+    let server_updates = p.server.stats().key_updates;
     // need an acked packet in the current phase first
     let id = p.client.open_bidi().unwrap();
     p.client.stream_write(id, b"one", false).unwrap();
+    let mut got = Vec::new();
+    p.run_until(2000, |p| {
+        drain(&mut p.server);
+        let mut b = [0u8; 16];
+        if let Ok((n, fin)) = p.server.stream_read(id, &mut b) {
+            got.extend_from_slice(&b[..n]);
+            assert!(!fin);
+        }
+        got.len() >= 3
+    });
+    assert_eq!(got, b"one");
     p.run_until(2000, |p| p.client.initiate_key_update().is_ok());
     p.client.stream_write(id, b"two", true).unwrap();
-    let mut got = vec![];
     p.run_until(5000, |p| {
-        while let Some(e) = p.server.poll_event() {
-            let _ = e;
-        }
+        drain(&mut p.server);
         let mut b = [0u8; 16];
-        let r = p.server.stream_read(id, &mut b);
-        if let Ok((n, _)) = r {
+        if let Ok((n, fin)) = p.server.stream_read(id, &mut b) {
             got.extend_from_slice(&b[..n]);
+            return fin;
         }
-        got == b"onetwo"
+        false
+    });
+    assert_eq!(got, b"onetwo");
+    p.run_until(2000, |p| {
+        p.client.stats().key_updates > client_updates
+            && p.server.stats().key_updates > server_updates
     });
     // and the server can update too, once it has had a packet acked in its new phase
     let sid = p.server.open_bidi().unwrap();
     p.server.stream_write(sid, b"x", false).unwrap();
+    let mut reverse = Vec::new();
+    p.run_until(2000, |p| {
+        drain(&mut p.client);
+        let mut b = [0u8; 4];
+        if let Ok((n, fin)) = p.client.stream_read(sid, &mut b) {
+            reverse.extend_from_slice(&b[..n]);
+            assert!(!fin);
+        }
+        !reverse.is_empty()
+    });
+    assert_eq!(reverse, b"x");
     p.run_until(2000, |p| p.server.initiate_key_update().is_ok());
     p.server.stream_write(sid, b"y", true).unwrap();
     p.run_until(2000, |p| {
         while p.client.poll_event().is_some() {}
         let mut b = [0u8; 4];
-        matches!(p.client.stream_read(sid, &mut b), Ok((_, true)))
+        if let Ok((n, fin)) = p.client.stream_read(sid, &mut b) {
+            reverse.extend_from_slice(&b[..n]);
+            return fin;
+        }
+        false
+    });
+    assert_eq!(reverse, b"xy");
+    p.run_until(2000, |p| {
+        p.client.stats().key_updates == client_updates + 2
+            && p.server.stats().key_updates == server_updates + 2
     });
 }
 
@@ -434,30 +441,49 @@ fn many_streams_and_limits() {
     assert_eq!(p.client.open_bidi(), Err(Error::StreamLimit));
     p.client.stream_write(a, b"a", true).unwrap();
     p.client.stream_write(b, b"b", true).unwrap();
-    let mut done = 0;
-    let mut sids = vec![];
+    let mut server_opened = [false; 2];
+    let mut server_done = [false; 2];
+    let mut client_done = [false; 2];
+    let mut server_data = [Vec::new(), Vec::new()];
+    let mut client_data = [Vec::new(), Vec::new()];
     p.run_until(5000, |p| {
-        while let Some(e) = p.server.poll_event() {
+        for e in drain(&mut p.server) {
             if let Event::StreamOpened(s) = e {
-                sids.push(s);
+                let i = [a, b]
+                    .iter()
+                    .position(|id| *id == s)
+                    .expect("unexpected stream");
+                server_opened[i] = true;
             }
         }
-        for s in &sids {
-            let mut buf = [0u8; 4];
-            if let Ok((1, true)) = p.server.stream_read(*s, &mut buf) {
-                p.server
-                    .stream_write(*s, b"ok", true)
-                    .unwrap_or_else(|_| panic!("{s:?}"));
+        for (i, s) in [a, b].into_iter().enumerate() {
+            let mut buf = [0u8; 1];
+            if server_opened[i]
+                && !server_done[i]
+                && let Ok((n, fin)) = p.server.stream_read(s, &mut buf)
+            {
+                server_data[i].extend_from_slice(&buf[..n]);
+                if fin {
+                    assert_eq!(server_data[i], [b'a' + i as u8]);
+                    assert_eq!(
+                        p.server.stream_write(s, &[b'o', b'a' + i as u8], true),
+                        Ok(2)
+                    );
+                    server_done[i] = true;
+                }
+            }
+            if !client_done[i]
+                && let Ok((n, fin)) = p.client.stream_read(s, &mut buf)
+            {
+                client_data[i].extend_from_slice(&buf[..n]);
+                if fin {
+                    assert_eq!(client_data[i], [b'o', b'a' + i as u8]);
+                    client_done[i] = true;
+                }
             }
         }
-        for s in [a, b] {
-            let mut buf = [0u8; 4];
-            if let Ok((2, true)) = p.client.stream_read(s, &mut buf) {
-                done += 1;
-            }
-        }
-        while p.client.poll_event().is_some() {}
-        done == 2
+        drain(&mut p.client);
+        client_done.into_iter().all(|done| done)
     });
     // credit returns once streams are fully closed
     // (slots are only recycled after their events have been drained)
@@ -468,20 +494,8 @@ fn many_streams_and_limits() {
     });
 }
 
-#[test]
-fn connection_size() {
-    eprintln!(
-        "size_of::<Connection<4, 2048>>() = {}",
-        core::mem::size_of::<Conn>()
-    );
-    eprintln!(
-        "size_of::<Connection<2, 1024>>() = {}",
-        core::mem::size_of::<Connection<'static, 2, 1024>>()
-    );
-}
-
-fn established_cwnd<const S: usize, const B: usize, const P: usize, const M: usize>(
-    p: &mut TunedPair<S, B, P, M>,
+fn established_cwnd<const S: usize, const B: usize, const P: usize>(
+    p: &mut TunedPair<S, B, P>,
 ) -> u64 {
     p.run_until(5000, |p| {
         p.client.is_handshake_confirmed() && p.server.is_handshake_confirmed()
@@ -511,7 +525,7 @@ fn congestion_window_grows_only_when_used() {
     assert_eq!(p.client.stats().cwnd, baseline);
     // With a large send buffer the window itself is the limit and grows.
     let (c, s, _, _) = configs(false);
-    let mut p = TunedPair::<4, 65536, 48, 8192>::new(c, s);
+    let mut p = TunedPair::<4, 65536, 48>::new(c, s);
     let baseline = established_cwnd(&mut p);
     transfer(&mut p, 200_000);
     assert!(p.client.stats().cwnd > baseline);

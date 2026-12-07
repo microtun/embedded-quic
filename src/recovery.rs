@@ -1,10 +1,7 @@
 //! Loss recovery and congestion control state (RFC 9002).
 
+use crate::collections::BoundedVec;
 use crate::types::Instant;
-#[cfg(feature = "alloc")]
-use alloc::vec::Vec;
-#[cfg(not(feature = "alloc"))]
-use heapless::Vec;
 
 /// Timer granularity (kGranularity, RFC 9002 §6.1.2).
 pub const GRANULARITY_US: u64 = 1_000;
@@ -208,10 +205,28 @@ pub mod ctrl {
 /// Local tracking capacity: retransmittable byte ranges recorded per packet.
 pub const RANGES_PER_PACKET: usize = 3;
 
-#[derive(Clone, Debug)]
-pub struct SentPacket {
+/// QUIC packet number spaces, in increasing encryption-level order (RFC 9000 §12.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub(crate) enum PacketSpace {
+    Initial,
+    Handshake,
+    Application,
+}
+
+impl PacketSpace {
+    pub(crate) const ALL: [Self; 3] = [Self::Initial, Self::Handshake, Self::Application];
+    pub(crate) const INITIAL_AND_HANDSHAKE: [Self; 2] = [Self::Initial, Self::Handshake];
+
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SentPacket {
     pub used: bool,
-    pub level: u8,
+    pub space: PacketSpace,
     pub ack_eliciting: bool,
     pub size: u16,
     pub pn: u64,
@@ -223,16 +238,13 @@ pub struct SentPacket {
     pub max_stream_data: u32,
     pub reset: u32,
     pub stop: u32,
-    #[cfg(not(feature = "alloc"))]
-    pub ranges: Vec<DataRange, RANGES_PER_PACKET, u8>,
-    #[cfg(feature = "alloc")]
-    pub ranges: Vec<DataRange>,
+    pub ranges: BoundedVec<DataRange, RANGES_PER_PACKET, u8>,
 }
 
 impl SentPacket {
     pub const EMPTY: Self = Self {
         used: false,
-        level: 0,
+        space: PacketSpace::Initial,
         ack_eliciting: false,
         size: 0,
         pn: 0,
@@ -243,8 +255,95 @@ impl SentPacket {
         max_stream_data: 0,
         reset: 0,
         stop: 0,
-        ranges: Vec::new(),
+        ranges: BoundedVec::new(),
     };
+}
+
+/// Per-connection recovery state. Reset in place to avoid copying packet storage.
+pub(crate) struct RecoveryState<const P: usize> {
+    pub(crate) rtt: Rtt,
+    pub(crate) cc: NewReno,
+    pub(crate) pto_count: u32,
+    pub(crate) pacing_at: Option<Instant>,
+    pub(crate) pacing_credit: u8,
+    pub(crate) pto_anchor: Instant,
+    pub(crate) sent: [SentPacket; P],
+    pub(crate) peer_max_ack_delay_us: u64,
+    pub(crate) peer_ack_delay_exponent: u64,
+    pub(crate) ack_history: BoundedVec<Instant, P>,
+    pub(crate) ack_history_floor: Option<Instant>,
+    pub(crate) first_rtt_sample_at: Option<Instant>,
+}
+
+impl<const P: usize> RecoveryState<P> {
+    pub(crate) const fn new(pacing_credit: u8) -> Self {
+        Self {
+            rtt: Rtt::new(0),
+            cc: NewReno::IDLE,
+            pto_count: 0,
+            pacing_at: None,
+            pacing_credit,
+            pto_anchor: Instant(0),
+            sent: [const { SentPacket::EMPTY }; P],
+            peer_max_ack_delay_us: 0,
+            peer_ack_delay_exponent: 0,
+            ack_history: BoundedVec::new(),
+            ack_history_floor: None,
+            first_rtt_sample_at: None,
+        }
+    }
+
+    pub(crate) fn reset(
+        &mut self,
+        initial_rtt_us: u64,
+        now: Instant,
+        pacing_credit: u8,
+        max_ack_delay_us: u64,
+        ack_delay_exponent: u64,
+    ) {
+        self.rtt = Rtt::new(initial_rtt_us);
+        self.cc = NewReno::new();
+        self.pto_count = 0;
+        self.pacing_at = None;
+        self.pacing_credit = pacing_credit;
+        self.pto_anchor = now;
+        for p in self.sent.iter_mut() {
+            *p = SentPacket::EMPTY;
+        }
+        self.peer_max_ack_delay_us = max_ack_delay_us;
+        self.peer_ack_delay_exponent = ack_delay_exponent;
+        self.ack_history.clear();
+        self.ack_history_floor = None;
+        self.first_rtt_sample_at = None;
+    }
+
+    // ACKed send times (including untracked send times treated conservatively
+    // as potentially ACKed). A floor marks history that can no longer be proved.
+    pub(crate) fn record_ack_time(&mut self, time: Instant) {
+        if self.ack_history.len() < P {
+            if self.ack_history.push(time).is_ok() {
+                return;
+            }
+            // Allocator exhausted (`alloc` only). Forget `time` conservatively:
+            // raising the floor to it blocks exactly the persistent-congestion
+            // windows that would have contained this ACK.
+            self.ack_history_floor = Some(self.ack_history_floor.map_or(time, |f| f.max(time)));
+            return;
+        }
+        let i = self
+            .ack_history
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, t)| **t)
+            .unwrap()
+            .0;
+        let oldest = self.ack_history[i];
+        let evicted = oldest.min(time);
+        if time > oldest {
+            self.ack_history[i] = time;
+        }
+        self.ack_history_floor = Some(self.ack_history_floor.map_or(evicted, |f| f.max(evicted)));
+    }
 }
 
 #[cfg(test)]

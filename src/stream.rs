@@ -1,113 +1,17 @@
 //! Fixed-capacity stream buffers.
+//!
+//! Byte-level bookkeeping (acknowledged, lost and received data) is kept as
+//! bounded sets of ranges rather than bitmaps, so a buffer's metadata does
+//! not grow with its capacity. When a set is full, each buffer degrades
+//! safely: senders over-approximate loss (a spurious retransmission), and
+//! receivers refuse a frame so that its packet is dropped unacknowledged and
+//! retransmitted by the peer.
 
-// A separate storage length keeps packed state usable on stable Rust, where
-// generic const expressions such as [u8; N.div_ceil(8)] are not supported.
-struct Bitmap<const M: usize> {
-    bytes: [u8; M],
-}
+use crate::ranges::RangeSet;
 
-impl<const M: usize> Bitmap<M> {
-    const fn new() -> Self {
-        Self { bytes: [0; M] }
-    }
-
-    fn clear(&mut self) {
-        self.bytes.fill(0);
-    }
-
-    // Visit the byte masks covering [start, end), including partial edges.
-    fn masks(start: usize, end: usize, mut f: impl FnMut(usize, u8)) {
-        let mut at = start;
-        while at < end {
-            let bit = at % 8;
-            let count = (end - at).min(8 - bit);
-            let mask = (((1u16 << count) - 1) << bit) as u8;
-            f(at / 8, mask);
-            at += count;
-        }
-    }
-
-    fn ring_masks<const N: usize>(offset: u64, len: usize, mut f: impl FnMut(usize, u8)) {
-        debug_assert!(len <= N);
-        if len == 0 {
-            return;
-        }
-        let at = (offset % N as u64) as usize;
-        let first = len.min(N - at);
-        Self::masks(at, at + first, &mut f);
-        Self::masks(0, len - first, f);
-    }
-
-    fn set_range(&mut self, start: usize, end: usize) {
-        Self::masks(start, end, |i, mask| self.bytes[i] |= mask);
-    }
-
-    fn ring_set<const N: usize>(&mut self, offset: u64, len: usize, value: bool) {
-        Self::ring_masks::<N>(offset, len, |i, mask| {
-            if value {
-                self.bytes[i] |= mask;
-            } else {
-                self.bytes[i] &= !mask;
-            }
-        });
-    }
-
-    // Count consecutive bits of the requested value, without per-bit modulo.
-    fn run(&self, start: usize, len: usize, value: bool) -> usize {
-        let mut count = 0;
-        while count < len {
-            let at = start + count;
-            let bit = at % 8;
-            let byte = self.bytes[at / 8];
-            let mismatch = if value { !byte } else { byte };
-            let span = (len - count).min(8 - bit);
-            let matched = ((mismatch >> bit).trailing_zeros() as usize).min(span);
-            count += matched;
-            if matched < span {
-                break;
-            }
-        }
-        count
-    }
-
-    fn ring_run<const N: usize>(&self, offset: u64, len: usize, value: bool) -> usize {
-        debug_assert!(len <= N);
-        if len == 0 {
-            return 0;
-        }
-        let at = (offset % N as u64) as usize;
-        let first = len.min(N - at);
-        let count = self.run(at, first, value);
-        if count < first {
-            count
-        } else {
-            first + self.run(0, len - first, value)
-        }
-    }
-
-    // Shift a linear reassembly bitmap down by n bits. Ascending writes cannot
-    // overwrite a source byte that a subsequent iteration still needs.
-    fn consume(&mut self, n: usize, extent: usize) {
-        let remaining = extent - n;
-        let old_bytes = extent.div_ceil(8);
-        let new_bytes = remaining.div_ceil(8);
-        let shift = n % 8;
-        for dst in 0..new_bytes {
-            let src = dst + n / 8;
-            let low = self.bytes[src] >> shift;
-            let high = if shift != 0 && src + 1 < old_bytes {
-                self.bytes[src + 1] << (8 - shift)
-            } else {
-                0
-            };
-            self.bytes[dst] = low | high;
-        }
-        if !remaining.is_multiple_of(8) {
-            self.bytes[new_bytes - 1] &= (1u8 << (remaining % 8)) - 1;
-        }
-        self.bytes[new_bytes..old_bytes].fill(0);
-    }
-}
+/// Disjoint byte ranges each buffer can track (acknowledged, lost, or
+/// received islands). Chunks that extend an existing range always fit.
+pub(crate) const RANGES: usize = 8;
 
 fn ring_write<const N: usize>(data: &mut [u8; N], offset: u64, src: &[u8]) {
     if src.is_empty() {
@@ -131,6 +35,7 @@ fn ring_read<const N: usize>(data: &[u8; N], offset: u64, out: &mut [u8]) {
 
 /// Stream identifier (RFC 9000 §2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct StreamId(pub u64);
 
 // Stream ID low bits encode the initiator and direction (RFC 9000 §2.1).
@@ -159,7 +64,7 @@ impl StreamId {
 
 /// Send-side buffer: holds data from the lowest unacknowledged offset.
 /// Storage is a ring of `N` bytes indexed by `offset % N`.
-pub struct SendBuf<const N: usize, const M: usize> {
+pub struct SendBuf<const N: usize, const R: usize = RANGES> {
     data: [u8; N],
     /// All data below `base` is acknowledged and dropped.
     base: u64,
@@ -167,10 +72,11 @@ pub struct SendBuf<const N: usize, const M: usize> {
     end: u64,
     /// Next never-sent offset.
     next: u64,
-    acked: Bitmap<M>,
-    lost: Bitmap<M>,
-    // Earliest potentially lost byte; avoids rescanning acknowledged prefixes.
-    lost_cursor: u64,
+    /// Acknowledged ranges above `base`, within `[base, next)`.
+    acked: RangeSet<R>,
+    /// Ranges awaiting retransmission, within `[base, next)`. May include
+    /// acknowledged or in-flight bytes when the set had to be widened.
+    lost: RangeSet<R>,
     pub fin: bool,
     fin_sent: bool,
     fin_acked: bool,
@@ -187,17 +93,16 @@ pub struct Chunk {
     pub fresh: u64,
 }
 
-impl<const N: usize, const M: usize> SendBuf<N, M> {
+impl<const N: usize, const R: usize> SendBuf<N, R> {
     pub const fn new() -> Self {
-        assert!(N > 0 && M >= N.div_ceil(8), "insufficient bitmap storage");
+        assert!(N > 0 && R > 0);
         Self {
             data: [0; N],
             base: 0,
             end: 0,
             next: 0,
-            acked: Bitmap::new(),
-            lost: Bitmap::new(),
-            lost_cursor: 0,
+            acked: RangeSet::new(),
+            lost: RangeSet::new(),
             fin: false,
             fin_sent: false,
             fin_acked: false,
@@ -210,7 +115,6 @@ impl<const N: usize, const M: usize> SendBuf<N, M> {
         self.next = 0;
         self.acked.clear();
         self.lost.clear();
-        self.lost_cursor = 0;
         self.fin = false;
         self.fin_sent = false;
         self.fin_acked = false;
@@ -242,7 +146,7 @@ impl<const N: usize, const M: usize> SendBuf<N, M> {
     /// Whether anything (retransmission, fresh data or a FIN) is ready, given
     /// the peer's stream flow-control limit.
     pub fn has_pending(&self, limit: u64) -> bool {
-        self.lost_cursor < self.next
+        !self.lost.is_empty()
             || self.fin_lost
             || (self.next < self.end && self.next < limit)
             || (self.fin && !self.fin_sent && self.next == self.end)
@@ -251,18 +155,12 @@ impl<const N: usize, const M: usize> SendBuf<N, M> {
     /// Choose the next chunk: retransmissions first, then fresh data up to `limit`
     /// (stream flow control) and `fresh_budget` (connection flow control).
     pub fn next_chunk(&self, max_len: usize, limit: u64, fresh_budget: u64) -> Option<Chunk> {
-        if self.lost_cursor < self.next {
-            let start = self.lost_cursor;
-            let len =
-                self.lost
-                    .ring_run::<N>(start, ((self.next - start) as usize).min(max_len), true);
-            let end = start + len as u64;
-            if end == start {
-                return None;
-            }
+        if let Some(lost) = self.lost.first() {
+            let len = (lost.end - lost.start).min(max_len as u64);
+            let end = lost.start + len;
             return Some(Chunk {
-                offset: start,
-                len: (end - start) as usize,
+                offset: lost.start,
+                len: len as usize,
                 fin: self.fin && end == self.end && (self.fin_lost || !self.fin_sent),
                 fresh: 0,
             });
@@ -297,11 +195,10 @@ impl<const N: usize, const M: usize> SendBuf<N, M> {
     /// Record that `chunk` was put in a packet.
     pub fn on_sent(&mut self, c: &Chunk) {
         let end = c.offset + c.len as u64;
-        let start = c.offset.max(self.base);
-        self.lost
-            .ring_set::<N>(start, end.saturating_sub(start) as usize, false);
+        // Retransmissions start at the first lost byte, so this only trims
+        // the front of a range and cannot fail.
+        self.lost.remove(c.offset.max(self.base), end);
         self.next = self.next.max(end);
-        self.advance_lost();
         if c.fin {
             self.fin_sent = true;
             self.fin_lost = false;
@@ -309,63 +206,50 @@ impl<const N: usize, const M: usize> SendBuf<N, M> {
     }
 
     pub fn on_ack(&mut self, offset: u64, len: u64, fin: bool) {
-        let end = offset + len;
         if fin {
             self.fin_acked = true;
             self.fin_lost = false;
         }
-        if end <= self.base {
+        let start = offset.max(self.base);
+        let end = (offset + len).min(self.next);
+        if start >= end {
             return;
         }
-        let start = offset.max(self.base);
-        let len = end.min(self.next).saturating_sub(start) as usize;
-        self.acked.ring_set::<N>(start, len, true);
-        self.lost.ring_set::<N>(start, len, false);
-        let prefix = self
-            .acked
-            .ring_run::<N>(self.base, (self.next - self.base) as usize, true);
-        self.acked.ring_set::<N>(self.base, prefix, false);
-        self.base += prefix as u64;
-        self.advance_lost();
-    }
-
-    fn advance_lost(&mut self) {
-        self.lost_cursor = self.lost_cursor.max(self.base);
-        self.lost_cursor += self.lost.ring_run::<N>(
-            self.lost_cursor,
-            (self.next - self.lost_cursor) as usize,
-            false,
-        ) as u64;
+        // A failed split leaves acknowledged bytes marked lost: at worst a
+        // spurious retransmission.
+        self.lost.remove(start, end);
+        if start == self.base {
+            self.base = end;
+        } else if !self.acked.insert(start, end) {
+            // Too fragmented to remember: resend it so that a later ACK,
+            // which can then extend `base` or an existing range, covers it.
+            self.lost.insert_or_widen(start, end);
+        }
+        while let Some(r) = self.acked.first().filter(|r| r.start <= self.base) {
+            self.base = self.base.max(r.end);
+            self.acked.remove_below(self.base);
+        }
+        self.lost.remove_below(self.base);
     }
 
     pub fn on_lost(&mut self, offset: u64, len: u64, fin: bool) {
         if fin && !self.fin_acked {
             self.fin_lost = true;
         }
-        let start = offset.max(self.base);
-        let len = (offset + len).min(self.next).saturating_sub(start) as usize;
-        if len == 0 {
-            return;
-        }
-        let acked = &self.acked.bytes;
-        let lost = &mut self.lost.bytes;
-        let mut first_lost = None;
-        Bitmap::<M>::ring_masks::<N>(start, len, |i, mask| {
-            let bits = mask & !acked[i];
-            lost[i] |= bits;
-            if bits != 0 && first_lost.is_none() {
-                // Masks are visited in stream-offset order, even at wraparound.
-                first_lost = Some(i * 8 + bits.trailing_zeros() as usize);
+        let mut start = offset.max(self.base);
+        let end = (offset + len).min(self.next);
+        // Mark only the gaps between acknowledged ranges.
+        for acked in self.acked.iter() {
+            if start >= end || acked.start >= end {
+                break;
             }
-        });
-        if let Some(first) = first_lost {
-            let at = (start % N as u64) as usize;
-            let delta = if first >= at {
-                first - at
-            } else {
-                N - at + first
-            };
-            self.lost_cursor = self.lost_cursor.min(start + delta as u64);
+            if acked.start > start {
+                self.lost.insert_or_widen(start, acked.start);
+            }
+            start = start.max(acked.end);
+        }
+        if start < end {
+            self.lost.insert_or_widen(start, end);
         }
     }
 
@@ -385,13 +269,11 @@ impl<const N: usize, const M: usize> SendBuf<N, M> {
 
 /// Receive-side ring buffer with out-of-order reassembly. The window is `N`
 /// bytes past the application's read offset.
-pub struct RecvBuf<const N: usize, const M: usize> {
+pub struct RecvBuf<const N: usize, const R: usize = RANGES> {
     data: [u8; N],
     read: u64,
-    present: Bitmap<M>,
-    /// Number of contiguous present bytes starting at `read` (cached so each
-    /// frame costs O(frame length), not O(N)).
-    contig: usize,
+    /// Received ranges, all at or above `read`.
+    present: RangeSet<R>,
     pub fin_size: Option<u64>,
     /// Highest offset received (for flow control accounting).
     pub highest: u64,
@@ -403,23 +285,24 @@ pub enum RecvError {
     FlowControl,
     /// Inconsistent final size.
     FinalSize,
+    /// Storing this data would need another disjoint range. Nothing was
+    /// changed; drop the packet unacknowledged so that it is retransmitted.
+    Fragmented,
 }
 
-impl<const N: usize, const M: usize> RecvBuf<N, M> {
+impl<const N: usize, const R: usize> RecvBuf<N, R> {
     pub const fn new() -> Self {
-        assert!(N > 0 && M >= N.div_ceil(8), "insufficient bitmap storage");
+        assert!(N > 0 && R > 0);
         Self {
             data: [0; N],
             read: 0,
-            present: Bitmap::new(),
-            contig: 0,
+            present: RangeSet::new(),
             fin_size: None,
             highest: 0,
         }
     }
     pub fn reset(&mut self) {
         self.read = 0;
-        self.contig = 0;
         self.present.clear();
         self.fin_size = None;
         self.highest = 0;
@@ -445,22 +328,16 @@ impl<const N: usize, const M: usize> RecvBuf<N, M> {
         Ok(())
     }
 
+    /// Store a STREAM frame. On error nothing is changed.
     pub fn insert(&mut self, offset: u64, src: &[u8], fin: bool) -> Result<(), RecvError> {
         self.check(offset, src.len(), fin)?;
         let end = offset + src.len() as u64;
         let s = offset.max(self.read);
         if s < end {
-            let skip = (s - offset) as usize;
-            ring_write(&mut self.data, s, &src[skip..]);
-            self.present.ring_set::<N>(s, (end - s) as usize, true);
-            // Extend the contiguous prefix only if this data touches it.
-            if s <= self.read + self.contig as u64 {
-                self.contig += self.present.ring_run::<N>(
-                    self.read + self.contig as u64,
-                    N - self.contig,
-                    true,
-                );
+            if !self.present.insert(s, end) {
+                return Err(RecvError::Fragmented);
             }
+            ring_write(&mut self.data, s, &src[(s - offset) as usize..]);
         }
         if fin {
             self.fin_size = Some(end);
@@ -471,16 +348,18 @@ impl<const N: usize, const M: usize> RecvBuf<N, M> {
 
     /// Contiguous bytes available to read.
     pub fn readable(&self) -> usize {
-        self.contig
+        match self.present.first() {
+            Some(r) if r.start <= self.read => (r.end - self.read) as usize,
+            _ => 0,
+        }
     }
 
     /// Read in-order data. Returns (bytes, fin_reached).
     pub fn read(&mut self, out: &mut [u8]) -> (usize, bool) {
         let n = self.readable().min(out.len());
         ring_read(&self.data, self.read, &mut out[..n]);
-        self.present.ring_set::<N>(self.read, n, false);
         self.read += n as u64;
-        self.contig -= n;
+        self.present.remove_below(self.read);
         (n, self.is_finished())
     }
 
@@ -496,7 +375,6 @@ impl<const N: usize, const M: usize> RecvBuf<N, M> {
         }
         let n = end - self.read;
         self.read = end;
-        self.contig = 0;
         self.present.clear();
         n
     }
@@ -508,72 +386,64 @@ impl<const N: usize, const M: usize> RecvBuf<N, M> {
 }
 
 /// Linear reassembly buffer for CRYPTO data (one level at a time).
-pub struct CryptoRecv<const N: usize, const M: usize> {
-    pub data: [u8; N],
+pub struct CryptoRecv<const N: usize, const R: usize = RANGES> {
+    data: [u8; N],
     /// Stream offset of `data[0]`.
-    pub base: u64,
-    present: Bitmap<M>,
-    /// Contiguous present bytes from `data[0]`.
-    contig: usize,
-    /// One past the highest present byte (0 if empty).
-    extent: usize,
+    base: u64,
+    /// Received ranges, all at or above `base`.
+    present: RangeSet<R>,
 }
 
-impl<const N: usize, const M: usize> CryptoRecv<N, M> {
+impl<const N: usize, const R: usize> CryptoRecv<N, R> {
     pub const fn new() -> Self {
-        assert!(N > 0 && M >= N.div_ceil(8), "insufficient bitmap storage");
+        assert!(N > 0 && R > 0);
         Self {
             data: [0; N],
             base: 0,
-            present: Bitmap::new(),
-            contig: 0,
-            extent: 0,
+            present: RangeSet::new(),
         }
     }
     pub fn reset(&mut self, base: u64) {
         self.base = base;
         self.present.clear();
-        self.contig = 0;
-        self.extent = 0;
     }
     pub fn has_unconsumed(&self) -> bool {
-        self.extent != 0
+        !self.present.is_empty()
     }
-    /// Returns `false` if data exceeds buffer capacity.
-    pub fn insert(&mut self, offset: u64, src: &[u8]) -> bool {
+    /// Store CRYPTO data. `FlowControl` means it exceeds the buffer; on
+    /// error nothing is changed.
+    pub fn insert(&mut self, offset: u64, src: &[u8]) -> Result<(), RecvError> {
         let end = offset + src.len() as u64;
         let s = offset.max(self.base);
         if s >= end {
-            return true;
+            return Ok(());
         }
         if end - self.base > N as u64 {
-            return false;
+            return Err(RecvError::FlowControl);
         }
-        let skip = (s - offset) as usize;
+        if !self.present.insert(s, end) {
+            return Err(RecvError::Fragmented);
+        }
         let at = (s - self.base) as usize;
-        let stop = at + src.len() - skip;
-        self.data[at..stop].copy_from_slice(&src[skip..]);
-        self.present.set_range(at, stop);
-        self.extent = self.extent.max(stop);
-        if at <= self.contig {
-            self.contig += self
-                .present
-                .run(self.contig, self.extent - self.contig, true);
-        }
-        true
+        self.data[at..(end - self.base) as usize].copy_from_slice(&src[(s - offset) as usize..]);
+        Ok(())
     }
     /// Contiguous bytes at the front.
     pub fn contiguous(&self) -> &[u8] {
-        &self.data[..self.contig]
+        match self.present.first() {
+            Some(r) if r.start == self.base => &self.data[..(r.end - self.base) as usize],
+            _ => &[],
+        }
     }
     pub fn consume(&mut self, n: usize) {
-        assert!(n <= self.contig);
-        let total = self.extent;
-        self.data.copy_within(n..total, 0);
-        self.present.consume(n, total);
+        assert!(n <= self.contiguous().len());
+        let extent = self
+            .present
+            .max()
+            .map_or(0, |m| (m + 1 - self.base) as usize);
+        self.data.copy_within(n..extent, 0);
         self.base += n as u64;
-        self.contig -= n;
-        self.extent -= n;
+        self.present.remove_below(self.base);
     }
 }
 
@@ -597,7 +467,7 @@ mod tests {
     fn recv_buf_contig_matches_model() {
         let mut x = X(0x9e37_79b9_7f4a_7c15);
         for _ in 0..300 {
-            let mut b = RecvBuf::<64, 8>::new();
+            let mut b = RecvBuf::<64, 64>::new();
             let total = 1 + x.n(400);
             let stream: [u8; 512] = core::array::from_fn(|i| i as u8);
             let mut model = [false; 512];
@@ -632,14 +502,15 @@ mod tests {
     fn crypto_recv_contig_matches_model() {
         let mut x = X(0x1234_5678_9abc_def0);
         for _ in 0..300 {
-            let mut c = CryptoRecv::<128, 16>::new();
+            let mut c = CryptoRecv::<128, 64>::new();
             let src: [u8; 1024] = core::array::from_fn(|i| (i * 7) as u8);
             let mut model = [false; 1024];
             let mut base = 0u64;
             for _ in 0..300 {
                 let off = base + x.n(128);
                 let len = x.n(24).min(base + 128 - off);
-                assert!(c.insert(off, &src[off as usize..(off + len) as usize]));
+                c.insert(off, &src[off as usize..(off + len) as usize])
+                    .unwrap();
                 for p in off..off + len {
                     model[p as usize] = true;
                 }
@@ -661,37 +532,10 @@ mod tests {
     }
 
     #[test]
-    fn packed_ring_masks_and_runs_match_byte_model() {
-        // Non-multiple-of-eight ring size: padding bits must never affect runs.
-        const N: usize = 19;
-        let mut bitmap = Bitmap::<3>::new();
-        let mut model = [false; N];
-        let mut x = X(0x3c6e_f372_fe94_f82b);
-        for _ in 0..4000 {
-            let start = x.n(1000);
-            let len = x.n(N as u64 + 1) as usize;
-            let value = x.n(2) != 0;
-            bitmap.ring_set::<N>(start, len, value);
-            for i in 0..len {
-                model[(start as usize + i) % N] = value;
-            }
-            for offset in 0..N {
-                for value in [false, true] {
-                    let expected = (0..N)
-                        .take_while(|&i| model[(offset + i) % N] == value)
-                        .count();
-                    assert_eq!(bitmap.ring_run::<N>(offset as u64, N, value), expected);
-                }
-            }
-        }
-        bitmap.clear();
-        assert_eq!(bitmap.ring_run::<N>(17, N, false), N);
-    }
-
-    #[test]
-    fn packed_send_matches_byte_state_model() {
+    fn send_matches_byte_state_model() {
         const N: usize = 65;
-        let mut send = SendBuf::<N, 9>::new();
+        // Enough ranges for any fragmentation of N bytes: no widening.
+        let mut send = SendBuf::<N, 64>::new();
         // 0 = unmarked, 1 = ACKed, 2 = lost. This mirrors the old byte arrays.
         let mut model = [0u8; N];
         let (mut base, mut end, mut next) = (0u64, 0u64, 0u64);
@@ -763,19 +607,19 @@ mod tests {
             let first_lost = (base..next)
                 .find(|&p| model[(p % N as u64) as usize] == 2)
                 .unwrap_or(next);
-            assert_eq!(send.lost_cursor, first_lost);
-            for (i, &mark) in model.iter().enumerate() {
-                assert_eq!(send.acked.run(i, 1, true) != 0, mark == 1);
-                assert_eq!(send.lost.run(i, 1, true) != 0, mark == 2);
+            assert_eq!(send.lost.min().unwrap_or(next), first_lost);
+            for pos in base..next {
+                let mark = model[(pos % N as u64) as usize];
+                assert_eq!(send.acked.contains(pos), mark == 1);
+                assert_eq!(send.lost.contains(pos), mark == 2);
             }
         }
     }
 
     #[test]
-    fn packed_send_ack_loss_overlap_and_odd_ring_wrap() {
-        let mut s = SendBuf::<19, 3>::new();
-        // Advance the base to force the next write to wrap, including the
-        // unused high bits of the last bitmap byte.
+    fn send_ack_loss_overlap_and_odd_ring_wrap() {
+        let mut s = SendBuf::<19>::new();
+        // Advance the base to force the next write to wrap.
         assert_eq!(s.write(&[1; 13]), 13);
         let c = s.next_chunk(19, 100, 100).unwrap();
         s.on_sent(&c);
@@ -808,8 +652,8 @@ mod tests {
     }
 
     #[test]
-    fn packed_receive_odd_ring_and_reset() {
-        let mut r = RecvBuf::<19, 3>::new();
+    fn receive_odd_ring_and_reset() {
+        let mut r = RecvBuf::<19>::new();
         r.insert(0, &[1; 13], false).unwrap();
         assert_eq!(r.read(&mut [0; 13]), (13, false));
         r.insert(20, &[3; 12], true).unwrap();
@@ -831,7 +675,7 @@ mod tests {
 
     #[test]
     fn send_buf_flow() {
-        let mut s = SendBuf::<16, 2>::new();
+        let mut s = SendBuf::<16>::new();
         assert_eq!(s.write(b"hello world, this is long"), 16);
         let c = s.next_chunk(10, 100, 100).unwrap();
         assert_eq!((c.offset, c.len), (0, 10));
@@ -858,7 +702,7 @@ mod tests {
 
     #[test]
     fn fragmented_ack_and_loss_keep_monotonic_sent_offset() {
-        let mut s = SendBuf::<64, 8>::new();
+        let mut s = SendBuf::<64, 64>::new();
         s.write(&[7; 64]);
         let c = s.next_chunk(64, 64, 64).unwrap();
         s.on_sent(&c);
@@ -879,7 +723,7 @@ mod tests {
 
     #[test]
     fn fragmented_receive_and_wrap() {
-        let mut r = RecvBuf::<64, 8>::new();
+        let mut r = RecvBuf::<64, 64>::new();
         for i in (1..64).step_by(2) {
             r.insert(i, &[i as u8], false).unwrap();
         }
@@ -897,7 +741,7 @@ mod tests {
 
     #[test]
     fn recv_buf_reassembly() {
-        let mut r = RecvBuf::<8, 1>::new();
+        let mut r = RecvBuf::<8>::new();
         r.insert(4, b"efgh", true).unwrap();
         assert_eq!(r.readable(), 0);
         r.insert(0, b"abcd", false).unwrap();
@@ -909,14 +753,137 @@ mod tests {
 
     #[test]
     fn crypto_recv() {
-        let mut c = CryptoRecv::<16, 2>::new();
-        assert!(c.insert(4, b"5678"));
+        let mut c = CryptoRecv::<16>::new();
+        c.insert(4, b"5678").unwrap();
         assert!(c.contiguous().is_empty());
-        assert!(c.insert(0, b"1234"));
+        c.insert(0, b"1234").unwrap();
         assert_eq!(c.contiguous(), b"12345678");
         c.consume(6);
         assert_eq!(c.contiguous(), b"78");
-        assert!(c.insert(8, b"9"));
+        c.insert(8, b"9").unwrap();
         assert_eq!(c.contiguous(), b"789");
+        assert_eq!(c.insert(16, &[0; 8]), Err(RecvError::FlowControl));
+    }
+
+    #[test]
+    fn crypto_recv_refuses_extra_fragments_without_change() {
+        let mut c = CryptoRecv::<32, 2>::new();
+        c.insert(2, b"c").unwrap();
+        c.insert(6, b"g").unwrap();
+        assert_eq!(c.insert(10, b"k"), Err(RecvError::Fragmented));
+        // Data touching an existing range always fits.
+        c.insert(3, b"de").unwrap();
+        c.insert(0, b"ab").unwrap();
+        assert_eq!(c.contiguous(), b"abcde");
+        c.insert(5, b"f").unwrap();
+        c.insert(10, b"k").unwrap();
+        assert_eq!(c.contiguous(), b"abcdefg");
+        c.consume(7);
+        assert!(c.has_unconsumed());
+        c.insert(7, b"hij").unwrap();
+        assert_eq!(c.contiguous(), b"hijk");
+    }
+
+    /// With almost no range capacity, a receiver that refuses (and so does
+    /// not acknowledge) fragmenting frames still reassembles everything from
+    /// a sender that keeps retransmitting unacknowledged data.
+    #[test]
+    fn tiny_receive_range_capacity_still_reassembles() {
+        let mut x = X(0x51f1_5eed);
+        let mut refused = 0;
+        for _ in 0..200 {
+            let mut r = RecvBuf::<128, 2>::new();
+            let src: [u8; 400] = core::array::from_fn(|i| (i * 13) as u8);
+            let mut acked = [false; 400];
+            let mut out = [0u8; 400];
+            let mut read = 0usize;
+            for _ in 0..100_000 {
+                if read == src.len() {
+                    break;
+                }
+                if x.n(2) == 0 {
+                    let (n, _) = r.read(&mut out[read..]);
+                    read += n;
+                }
+                // Retransmit a random unacknowledged chunk inside the window.
+                let off = r.read_offset() as usize + x.n(128) as usize;
+                let len = (1 + x.n(16) as usize).min(r.read_offset() as usize + 128 - off);
+                let end = (off + len).min(src.len());
+                if off >= end || acked[off..end].iter().all(|&a| a) {
+                    continue;
+                }
+                let before = r.readable();
+                match r.insert(off as u64, &src[off..end], end == src.len()) {
+                    Ok(()) => acked[off..end].fill(true),
+                    Err(e) => {
+                        assert_eq!(e, RecvError::Fragmented);
+                        assert_eq!(r.readable(), before);
+                        refused += 1;
+                    }
+                }
+            }
+            assert_eq!(read, src.len());
+            assert_eq!(out, src);
+            assert!(r.is_finished());
+        }
+        assert!(refused > 1000, "overflow path not exercised: {refused}");
+    }
+
+    /// With almost no range capacity, a sender over a lossy, reordering
+    /// path only releases acknowledged bytes and still finishes.
+    #[test]
+    fn tiny_send_range_capacity_is_safe_and_completes() {
+        extern crate std;
+        use std::vec::Vec;
+        let mut x = X(0xacc0_1ade);
+        let mut full = 0;
+        for _ in 0..200 {
+            let mut s = SendBuf::<96, 2>::new();
+            assert_eq!(s.write(&[5; 96]), 96);
+            s.fin = true;
+            let mut truly_acked = [false; 96];
+            let mut fin_acked = false;
+            let mut in_flight: Vec<Chunk> = Vec::new();
+            let mut done = false;
+            for _ in 0..100_000 {
+                match x.n(4) {
+                    0 | 1 => {
+                        if let Some(c) = s.next_chunk(1 + x.n(12) as usize, u64::MAX, u64::MAX) {
+                            s.on_sent(&c);
+                            in_flight.push(c);
+                        }
+                    }
+                    2 if !in_flight.is_empty() => {
+                        let c = in_flight.swap_remove(x.n(in_flight.len() as u64) as usize);
+                        if x.n(3) == 0 {
+                            s.on_lost(c.offset, c.len as u64, c.fin);
+                        } else {
+                            let (a, b) = (c.offset as usize, c.offset as usize + c.len);
+                            truly_acked[a..b].fill(true);
+                            fin_acked |= c.fin;
+                            s.on_ack(c.offset, c.len as u64, c.fin);
+                        }
+                    }
+                    _ if x.n(50) == 0 => {
+                        // PTO: everything in flight may be lost.
+                        for c in in_flight.drain(..) {
+                            s.on_lost(c.offset, c.len as u64, c.fin);
+                        }
+                        s.requeue_unacked();
+                    }
+                    _ => {}
+                }
+                full += usize::from(s.acked.len() == 2 || s.lost.len() == 2);
+                // Safety: only acknowledged bytes are released.
+                assert!(truly_acked[..s.base as usize].iter().all(|&a| a));
+                if s.all_acked() {
+                    assert!(fin_acked && truly_acked.iter().all(|&a| a));
+                    done = true;
+                    break;
+                }
+            }
+            assert!(done, "sender did not finish");
+        }
+        assert!(full > 1000, "overflow path not exercised: {full}");
     }
 }

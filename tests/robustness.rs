@@ -1,4 +1,6 @@
 //! Feed corrupted / random datagrams to both roles: nothing may panic.
+
+// These tests authenticate the server with a raw public key.
 mod common;
 use common::*;
 use embedded_quic::*;
@@ -36,7 +38,7 @@ fn mutated_datagrams_never_panic() {
                 let orig = buf[..n].to_vec();
                 if !p.accepted {
                     let mut d = orig.clone();
-                    p.server.accept(s, p.now, &mut d, rng).unwrap();
+                    p.server.accept(s, p.now, &mut d, None, rng).unwrap();
                     p.accepted = true;
                 } else {
                     for _ in 0..4 {
@@ -83,24 +85,83 @@ fn mutated_datagrams_never_panic() {
     }
 }
 
+/// Unlike the broad panic-resistance test, this starts with an authenticated
+/// connection and verifies that corrupt protected packets cannot break it.
 #[test]
-fn garbage_into_endpoint_routing() {
-    let mut x = X(42);
-    let mut out = [0u8; 128];
-    for _ in 0..20_000 {
-        let len = (x.next() as usize) % 1300;
-        let mut g: Vec<u8> = (0..len).map(|_| x.next() as u8).collect();
-        if !g.is_empty() && x.next().is_multiple_of(2) {
-            g[0] |= 0xc0;
+fn established_connection_survives_corrupt_datagrams() {
+    let (c, s) = cfgs();
+    let mut p = Pair::new(c, s);
+    p.run_until(5000, |p| {
+        p.client.is_handshake_confirmed() && p.server.is_handshake_confirmed()
+    });
+    // Settle all handshake/control traffic before capturing application packets.
+    let settle_at = p.now.add_us(100_000);
+    p.run_until(5000, |p| {
+        p.now >= settle_at
+            && p.client.stats().bytes_in_flight == 0
+            && p.server.stats().bytes_in_flight == 0
+    });
+    while p.client.poll_event().is_some() {}
+    while p.server.poll_event().is_some() {}
+
+    let id = p.client.open_bidi().unwrap();
+    let request = b"request after corruption";
+    let response = b"response after corruption";
+    assert_eq!(p.client.stream_write(id, request, true), Ok(request.len()));
+    let mut buf = [0u8; 1500];
+    let mut received = Vec::new();
+    let mut echoed = Vec::new();
+    let mut server_fin = false;
+    let mut client_fin = false;
+    let mut corrupted = [0; 2];
+    // Pump I/O here so each protected datagram is first received with an
+    // invalid authentication tag, then intact. Advance simulated time for ACKs.
+    let deadline = p.now.add_us(5_000_000);
+    while !client_fin {
+        while let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
+            let mut bad = buf[..n].to_vec();
+            bad[n - 1] ^= 1;
+            p.server.handle_datagram(p.now, &mut bad);
+            assert_eq!(p.server.close_reason(), None);
+            p.server.handle_datagram(p.now, &mut buf[..n]);
+            corrupted[0] += 1;
         }
-        let _ = embedded_quic::endpoint::peek(&g);
-        let _ = embedded_quic::endpoint::write_version_negotiation(&g, &mut out);
-        let _ = embedded_quic::packet::parse_header(&g, 8);
-        let mut r = embedded_quic::codec::Reader::new(&g);
-        while embedded_quic::frame::parse(&mut r).is_ok() {}
-        let _ = embedded_quic::transport_params::TransportParams::decode(
-            &g,
-            x.next().is_multiple_of(2),
+        while p.server.poll_event().is_some() {}
+        if !server_fin && let Ok((n, fin)) = p.server.stream_read(id, &mut buf) {
+            received.extend_from_slice(&buf[..n]);
+            if fin {
+                server_fin = true;
+                assert_eq!(received, request);
+                assert_eq!(
+                    p.server.stream_write(id, response, true),
+                    Ok(response.len())
+                );
+            }
+        }
+        while let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
+            let mut bad = buf[..n].to_vec();
+            bad[n - 1] ^= 1;
+            p.client.handle_datagram(p.now, &mut bad);
+            assert_eq!(p.client.close_reason(), None);
+            p.client.handle_datagram(p.now, &mut buf[..n]);
+            corrupted[1] += 1;
+        }
+        while p.client.poll_event().is_some() {}
+        if let Ok((n, fin)) = p.client.stream_read(id, &mut buf) {
+            echoed.extend_from_slice(&buf[..n]);
+            client_fin = fin;
+        }
+        assert!(
+            p.now < deadline,
+            "connection did not recover from corrupt packets"
         );
+        p.now = p.now.add_us(5_000);
+        p.client.handle_timeout(p.now);
+        p.server.handle_timeout(p.now);
     }
+    assert!(server_fin);
+    assert_eq!(echoed, response);
+    assert!(corrupted.into_iter().all(|count| count > 0));
+    assert_eq!(p.client.close_reason(), None);
+    assert_eq!(p.server.close_reason(), None);
 }

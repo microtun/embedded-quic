@@ -1,18 +1,7 @@
 //! Interoperability tests against quinn (rustls, raw public keys) over real UDP.
 
 // The ring-backed test provider only supports classical signatures.
-#![cfg(all(
-    any(feature = "ecdsa-p256", feature = "ecdsa-p384", feature = "ed25519"),
-    any(
-        feature = "x25519mlkem768",
-        feature = "secp256r1mlkem768",
-        feature = "ml-kem-768",
-        feature = "ml-kem-1024",
-        feature = "x25519",
-        feature = "secp256r1",
-        feature = "secp384r1"
-    )
-))]
+#![cfg(all(classical_signature, interop_key_exchange))]
 
 mod common;
 use common::*;
@@ -20,6 +9,7 @@ use embedded_quic::*;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[cfg(feature = "ecdsa-p256")]
@@ -28,7 +18,8 @@ use p256::pkcs8::EncodePrivateKey;
 use p384::pkcs8::EncodePrivateKey;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{
-    CryptoProvider, WebPkiSupportedAlgorithms, verify_tls13_signature_with_raw_key,
+    ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SupportedKxGroup,
+    WebPkiSupportedAlgorithms, verify_tls13_signature_with_raw_key,
 };
 use rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, SubjectPublicKeyInfoDer,
@@ -320,13 +311,13 @@ impl Loss {
 
 /// Drive one of our connections over a UDP socket. `app` is called after
 /// every I/O round and returns true when done.
-fn drive(
-    conn: &mut Conn,
+fn drive<const D: usize>(
+    conn: &mut Connection<'static, 4, 2048, 48, D>,
     sock: &UdpSocket,
     peer: &mut Option<SocketAddr>,
     start: std::time::Instant,
     loss_pct: u64,
-    mut app: impl FnMut(&mut Conn, Instant) -> bool,
+    mut app: impl FnMut(&mut Connection<'static, 4, 2048, 48, D>, Instant) -> bool,
 ) {
     let now = || Instant::from_micros(start.elapsed().as_micros() as u64);
     let mut loss = Loss {
@@ -401,10 +392,17 @@ fn run_our_client(
             return false;
         }
         let id = *stream.get_or_insert_with(|| c.open_bidi().unwrap());
-        if sent < data.len() {
-            sent += c.stream_write(id, &data[sent..], true).unwrap_or(0);
+        let limit = if key_update && !updated {
+            data.len() / 2
+        } else {
+            data.len()
+        };
+        if sent < limit {
+            sent += c
+                .stream_write(id, &data[sent..limit], limit == data.len())
+                .unwrap_or(0);
         }
-        if key_update && !updated && sent > data.len() / 2 && c.initiate_key_update().is_ok() {
+        if key_update && !updated && sent == limit && c.initiate_key_update().is_ok() {
             updated = true;
         }
         let mut b = [0u8; 1024];
@@ -425,6 +423,10 @@ fn run_our_client(
         conn.close_reason()
     );
     assert!(!key_update || updated, "key update never initiated");
+    assert!(
+        !key_update || conn.stats().key_updates > 0,
+        "client did not authenticate any packet in the new key phase"
+    );
     conn
 }
 
@@ -495,7 +497,7 @@ fn our_client_vs_quinn_keys(
     eprintln!("client stats: {:?}", conn.stats());
 }
 
-fn supported_test_groups() -> impl Iterator<Item = &'static dyn rustls::crypto::SupportedKxGroup> {
+fn supported_test_groups() -> impl Iterator<Item = &'static dyn SupportedKxGroup> {
     [
         #[cfg(feature = "x25519mlkem768")]
         rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
@@ -529,18 +531,54 @@ fn each_supported_group_interoperates_in_both_roles() {
     }
 }
 
-/// Force each enabled cipher independently in both roles, including key updates.
+/// Our client sends a share only for its most preferred group. A server
+/// limited to the least preferred one answers with a HelloRetryRequest,
+/// which the client must follow to complete the handshake.
 #[test]
-fn each_enabled_cipher_interoperates() {
+fn client_follows_hello_retry_request() {
+    let groups: Vec<_> = supported_test_groups().collect();
+    // With SecP384r1MLKEM1024 enabled, the client's first share is for a
+    // group rustls lacks, so every group below needs a retry.
+    let retried = if cfg!(feature = "secp384r1mlkem1024") {
+        &groups[..]
+    } else {
+        &groups[1..]
+    };
+    for &group in retried {
+        let p = CryptoProvider {
+            kx_groups: vec![group],
+            ..rustls::crypto::ring::default_provider()
+        };
+        our_client_vs_quinn_with(false, false, 0, false, 3_000, Arc::new(p));
+    }
+    // Also with a Retry packet and loss, so the second ClientHello is
+    // retransmitted on its own.
+    if let Some(&group) = retried.last() {
+        let p = CryptoProvider {
+            kx_groups: vec![group],
+            ..rustls::crypto::ring::default_provider()
+        };
+        our_client_vs_quinn_with(true, true, 10, false, 3_000, Arc::new(p));
+    }
+}
+
+fn supported_test_ciphers() -> impl Iterator<Item = rustls::SupportedCipherSuite> {
     use rustls::crypto::ring::cipher_suite;
-    for suite in [
+    [
         #[cfg(feature = "aes-128-gcm")]
         cipher_suite::TLS13_AES_128_GCM_SHA256,
         #[cfg(feature = "aes-256-gcm")]
         cipher_suite::TLS13_AES_256_GCM_SHA384,
         #[cfg(feature = "chacha20-poly1305")]
         cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-    ] {
+    ]
+    .into_iter()
+}
+
+/// Force each enabled cipher independently in both roles, including key updates.
+#[test]
+fn each_enabled_cipher_interoperates() {
+    for suite in supported_test_ciphers() {
         let mut p = (*provider()).clone();
         p.cipher_suites = vec![suite];
         let p = Arc::new(p);
@@ -549,12 +587,26 @@ fn each_enabled_cipher_interoperates() {
     }
 }
 
-/// Every pairing of enabled key types interoperates, with mutual
-/// authentication, in both roles.
+/// Same-algorithm and cyclic mixed-algorithm pairings, in both roles.
 #[test]
-fn all_key_type_pairs_interoperate() {
-    for &server in INTEROP_KEY_KINDS {
-        for &client in INTEROP_KEY_KINDS {
+fn representative_key_type_pairs_interoperate() {
+    key_type_pairs_interoperate(false);
+}
+
+/// The remaining mixed pairings, run by the extended CI step.
+#[test]
+#[ignore = "extended authentication matrix"]
+fn remaining_key_type_pairs_interoperate() {
+    key_type_pairs_interoperate(true);
+}
+
+fn key_type_pairs_interoperate(extended: bool) {
+    for (i, &server) in INTEROP_KEY_KINDS.iter().enumerate() {
+        for (j, &client) in INTEROP_KEY_KINDS.iter().enumerate() {
+            let representative = i == j || j == (i + 1) % INTEROP_KEY_KINDS.len();
+            if representative == extended {
+                continue;
+            }
             eprintln!("server {server:?}, client {client:?}");
             let kinds = (server, client);
             our_client_vs_quinn_keys(true, false, 0, false, 3_000, provider(), kinds);
@@ -566,11 +618,6 @@ fn all_key_type_pairs_interoperate() {
 #[test]
 fn client_basic() {
     our_client_vs_quinn(false, false, 0, false, 20_000);
-}
-
-#[test]
-fn client_mutual_auth() {
-    our_client_vs_quinn(true, false, 0, false, 5_000);
 }
 
 #[test]
@@ -604,7 +651,7 @@ fn run_our_server(
     sock.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let (n, from) = sock.recv_from(&mut buf).unwrap();
-    conn.accept(cfg, now(), &mut buf[..n], rng).unwrap();
+    conn.accept(cfg, now(), &mut buf[..n], None, rng).unwrap();
     let mut peer = Some(from);
     let mut bufs: Vec<(StreamId, Vec<u8>, bool)> = Vec::new();
     let mut done = 0;
@@ -705,7 +752,10 @@ fn quinn_client_vs_our_server_keys(
         c.idle_timeout_ms = 10_000;
         leak(c)
     };
-    let server = std::thread::spawn(move || run_our_server(sock, cfg, loss, streams));
+    // Finish a warm-up stream before forcing a key update. Every measured
+    // stream then starts after the update instead of racing a wall-clock delay.
+    let expect_streams = streams + usize::from(key_update);
+    let server = std::thread::spawn(move || run_our_server(sock, cfg, loss, expect_streams));
     let qc = quinn_client_config_with(&skey, mutual.then_some(&ckey), client_provider);
     rt.block_on(async move {
         let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -715,6 +765,13 @@ fn quinn_client_vs_our_server_keys(
             .unwrap()
             .await
             .expect("quinn: connect");
+        if key_update {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(b"before key update").await.unwrap();
+            send.finish().unwrap();
+            assert_eq!(recv.read_to_end(1024).await.unwrap(), b"before key update");
+            conn.force_key_update();
+        }
         let mut tasks = Vec::new();
         for k in 0..streams {
             let c2 = conn.clone();
@@ -727,10 +784,6 @@ fn quinn_client_vs_our_server_keys(
                 let back = r.read_to_end(1 << 20).await.unwrap();
                 assert_eq!(back, data);
             }));
-            if key_update && k == 0 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                conn.force_key_update();
-            }
         }
         for t in tasks {
             t.await.unwrap();
@@ -746,17 +799,16 @@ fn quinn_client_vs_our_server_keys(
     if mutual {
         assert_eq!(conn.peer_spki_sha256(), Some(&ckey.id.spki_sha256()));
     }
+    assert!(
+        !key_update || conn.stats().key_updates > 0,
+        "server did not authenticate any packet in the new key phase"
+    );
     eprintln!("server stats: {:?}", conn.stats());
 }
 
 #[test]
 fn server_basic() {
     quinn_client_vs_our_server(false, 0, false, 20_000, 1);
-}
-
-#[test]
-fn server_mutual_auth() {
-    quinn_client_vs_our_server(true, 0, false, 5_000, 1);
 }
 
 #[test]
@@ -769,7 +821,71 @@ fn server_key_update() {
     quinn_client_vs_our_server(false, 0, true, 60_000, 2);
 }
 
-/// Force a retry by leading with a disabled group or a weaker P-256 share.
+/// Count key-share creation in the rustls client without modifying its crypto.
+#[derive(Debug)]
+struct ObservedGroup {
+    inner: &'static dyn SupportedKxGroup,
+    starts: AtomicUsize,
+}
+
+impl ObservedGroup {
+    fn new(inner: &'static dyn SupportedKxGroup) -> &'static Self {
+        leak(Self {
+            inner,
+            starts: AtomicUsize::new(0),
+        })
+    }
+
+    fn starts(&self) -> usize {
+        self.starts.load(Ordering::Relaxed)
+    }
+}
+
+impl SupportedKxGroup for ObservedGroup {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
+        self.starts.fetch_add(1, Ordering::Relaxed);
+        self.inner.start()
+    }
+
+    fn name(&self) -> rustls::NamedGroup {
+        self.inner.name()
+    }
+
+    fn start_and_complete(
+        &self,
+        peer_pub_key: &[u8],
+    ) -> Result<CompletedKeyExchange, rustls::Error> {
+        self.inner.start_and_complete(peer_pub_key)
+    }
+
+    fn fips(&self) -> bool {
+        self.inner.fips()
+    }
+
+    fn usable_for_version(&self, version: rustls::ProtocolVersion) -> bool {
+        self.inner.usable_for_version(version)
+    }
+}
+
+/// The initial share is classical (or an unrelated hybrid), so the second
+/// group cannot be sent as an implicit hybrid component. A new share for it
+/// proves that the client processed an HRR selecting that group.
+fn server_retry_case(
+    first: &'static dyn SupportedKxGroup,
+    selected: &'static dyn SupportedKxGroup,
+) {
+    let first = ObservedGroup::new(first);
+    let selected = ObservedGroup::new(selected);
+    let p = CryptoProvider {
+        kx_groups: vec![first, selected],
+        ..rustls::crypto::ring::default_provider()
+    };
+    quinn_client_vs_our_server_with(true, 0, false, 3_000, 1, Arc::new(p));
+    assert_eq!(first.starts(), 1, "initial share: {:?}", first.name());
+    assert_eq!(selected.starts(), 1, "HRR share: {:?}", selected.name());
+}
+
+/// Exercise direct negotiation and retry to a preferred or enabled group.
 #[test]
 fn server_hello_retry_request() {
     use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
@@ -778,54 +894,33 @@ fn server_hello_retry_request() {
     } else if !cfg!(feature = "x25519") {
         X25519
     } else {
-        // If P-256 is enabled, it is the lowest-priority supported group.
         SECP256R1
     };
     for group in supported_test_groups() {
-        if first.name() == group.name() {
-            continue;
+        if first.name() != group.name() {
+            server_retry_case(first, group);
         }
+    }
+    // Preserve the original server-only authentication/no-retry scenario.
+    #[cfg(feature = "secp256r1")]
+    {
+        let group = ObservedGroup::new(SECP256R1);
         let p = CryptoProvider {
-            kx_groups: vec![first, group],
+            kx_groups: vec![group],
             ..rustls::crypto::ring::default_provider()
         };
-        quinn_client_vs_our_server_with(true, 0, false, 3_000, 1, Arc::new(p));
+        quinn_client_vs_our_server_with(false, 0, false, 3_000, 1, Arc::new(p));
+        assert_eq!(group.starts(), 1, "P-256 must not retry");
     }
-}
-
-#[cfg(feature = "x25519")]
-#[test]
-fn server_accepts_x25519_only_client() {
-    use rustls::crypto::ring::kx_group::X25519;
-    let p = CryptoProvider {
-        kx_groups: vec![X25519],
-        ..rustls::crypto::ring::default_provider()
-    };
-    quinn_client_vs_our_server_with(true, 0, false, 3_000, 1, Arc::new(p));
-}
-
-/// Client offers P-256 first: handshake completes without HelloRetryRequest.
-#[cfg(feature = "secp256r1")]
-#[test]
-fn server_p256_first_no_retry() {
-    use rustls::crypto::ring::kx_group::SECP256R1;
-    let p = CryptoProvider {
-        kx_groups: vec![SECP256R1],
-        ..rustls::crypto::ring::default_provider()
-    };
-    quinn_client_vs_our_server_with(false, 0, false, 3_000, 1, Arc::new(p));
-}
-
-/// Without X25519, an X25519-first client can retry with P-256.
-#[cfg(all(not(feature = "x25519"), feature = "secp256r1"))]
-#[test]
-fn server_x25519_first_retries_with_p256() {
-    use rustls::crypto::ring::kx_group::{SECP256R1, X25519};
-    let p = CryptoProvider {
-        kx_groups: vec![X25519, SECP256R1],
-        ..rustls::crypto::ring::default_provider()
-    };
-    quinn_client_vs_our_server_with(true, 0, false, 3_000, 1, Arc::new(p));
+    #[cfg(all(not(feature = "x25519"), feature = "secp256r1"))]
+    if first.name() != X25519.name() {
+        server_retry_case(X25519, SECP256R1);
+    }
+    #[cfg(all(not(feature = "x25519mlkem768"), feature = "secp256r1"))]
+    server_retry_case(
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        SECP256R1,
+    );
 }
 
 /// A client offering only X25519MLKEM768 completes the post-quantum
@@ -840,19 +935,6 @@ fn server_accepts_hybrid_only_client() {
     quinn_client_vs_our_server_with(true, 5, false, 3_000, 1, Arc::new(p));
 }
 
-/// Without X25519MLKEM768, a client that leads with it retries with P-256.
-#[cfg(all(not(feature = "x25519mlkem768"), feature = "secp256r1"))]
-#[test]
-fn server_without_hybrid_retries_with_p256() {
-    use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
-    use rustls::crypto::ring::kx_group::SECP256R1;
-    let p = CryptoProvider {
-        kx_groups: vec![X25519MLKEM768, SECP256R1],
-        ..rustls::crypto::ring::default_provider()
-    };
-    quinn_client_vs_our_server_with(true, 0, false, 3_000, 1, Arc::new(p));
-}
-
 /// With `p256` disabled, a P-256-only client is refused cleanly.
 #[cfg(not(feature = "secp256r1"))]
 #[test]
@@ -864,16 +946,6 @@ fn server_rejects_p256_only_client() {
 #[test]
 fn server_rejects_disabled_p256_hybrid_client() {
     reject_single_group_client(rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768);
-}
-
-#[cfg(feature = "secp384r1")]
-#[test]
-fn server_accepts_p384_only_client() {
-    let p = CryptoProvider {
-        kx_groups: vec![rustls::crypto::ring::kx_group::SECP384R1],
-        ..rustls::crypto::ring::default_provider()
-    };
-    quinn_client_vs_our_server_with(true, 0, false, 3_000, 1, Arc::new(p));
 }
 
 /// A client that offers only P-384 is refused cleanly when disabled.
@@ -895,7 +967,7 @@ fn server_rejects_x25519_only_client() {
     not(feature = "secp384r1"),
     not(feature = "x25519"),
 ))]
-fn reject_single_group_client(group: &'static dyn rustls::crypto::SupportedKxGroup) {
+fn reject_single_group_client(group: &'static dyn SupportedKxGroup) {
     let p = CryptoProvider {
         kx_groups: vec![group],
         ..rustls::crypto::ring::default_provider()
@@ -979,7 +1051,7 @@ fn endpoint_test<
         let mut accepted = 0;
         let mut closed = 0;
         let mut streams: Vec<(ConnHandle, StreamId, Vec<u8>, bool)> = vec![];
-        while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+        while !stop2.load(Ordering::Relaxed) {
             while let Some((to, n)) = ep.poll_transmit(now(), &mut buf) {
                 sock.send_to(&buf[..n], to).unwrap();
             }
@@ -1056,7 +1128,7 @@ fn endpoint_test<
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     });
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
     let (accepted, closed, live, retries) = server.join().unwrap();
     assert_eq!(accepted, clients);
     assert_eq!(closed, clients);
@@ -1098,4 +1170,145 @@ fn endpoint_with_retry() {
 #[test]
 fn endpoint_heap_store() {
     endpoint_test(HeapStore::<'static, SocketAddr, 4, 2048>::new(8), 5, false);
+}
+
+// ---------------------------------------------------------------------------
+// Unreliable datagrams (RFC 9221). quinn enables DATAGRAM frames by default.
+
+type DgramConn = Connection<'static, 4, 2048, 48, 4096>;
+
+/// Payload sizes exchanged one at a time; the last is our largest datagram.
+fn datagram_sizes(max: usize) -> [usize; 5] {
+    [0, 1, 100, 1000, max]
+}
+
+#[test]
+fn client_datagrams() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let skey = TestKey::of(INTEROP_KEY_KINDS[0]);
+    let sc = quinn_server_config(&skey, None, provider());
+    let endpoint =
+        rt.block_on(async { quinn::Endpoint::server(sc, "127.0.0.1:0".parse().unwrap()).unwrap() });
+    let addr = endpoint.local_addr().unwrap();
+    let server = rt.spawn(async move {
+        let conn = endpoint
+            .accept()
+            .await
+            .unwrap()
+            .await
+            .expect("quinn: handshake failed");
+        let mut echoed = 0;
+        while let Ok(d) = conn.read_datagram().await {
+            conn.send_datagram(d).expect("quinn: send_datagram");
+            echoed += 1;
+        }
+        echoed
+    });
+    let cfg = our_config(None, Some(&skey), true);
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let start = std::time::Instant::now();
+    let mut conn = Box::new(DgramConn::new());
+    conn.connect(cfg, Instant::from_micros(0), rng).unwrap();
+    let mut peer = Some(addr);
+    let mut next = 0;
+    let mut waiting: Option<Vec<u8>> = None;
+    drive(&mut conn, &sock, &mut peer, start, 0, |c, now| {
+        while c.poll_event().is_some() {}
+        if c.is_closed() {
+            return true;
+        }
+        if !c.is_established() {
+            return false;
+        }
+        let max = c.datagram_max_size().expect("quinn accepts datagrams");
+        if let Some(want) = &waiting {
+            let mut b = [0u8; 2048];
+            match c.datagram_recv(&mut b) {
+                Ok(n) => {
+                    assert_eq!(&b[..n], &want[..], "echo mismatch");
+                    waiting = None;
+                    next += 1;
+                }
+                Err(Error::WouldBlock) => return false,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        let sizes = datagram_sizes(max);
+        if next == sizes.len() {
+            c.close(now, 0, "done");
+            return false;
+        }
+        let d = payload(sizes[next]);
+        c.datagram_send(&d).unwrap();
+        waiting = Some(d);
+        false
+    });
+    assert_eq!(next, 5, "client finished early: {:?}", conn.close_reason());
+    assert_eq!(rt.block_on(server).unwrap(), 5);
+    let st = conn.stats();
+    assert_eq!((st.datagrams_sent, st.datagrams_received), (5, 5));
+}
+
+fn run_our_datagram_echo_server(sock: UdpSocket, cfg: &'static Config<'static>) -> Box<DgramConn> {
+    let start = std::time::Instant::now();
+    let now = || Instant::from_micros(start.elapsed().as_micros() as u64);
+    let mut conn = Box::new(DgramConn::new());
+    let mut buf = [0u8; 2048];
+    sock.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let (n, from) = sock.recv_from(&mut buf).unwrap();
+    conn.accept(cfg, now(), &mut buf[..n], None, rng).unwrap();
+    let mut peer = Some(from);
+    drive(&mut conn, &sock, &mut peer, start, 0, |c, _now| {
+        while c.poll_event().is_some() {}
+        if c.is_closed() {
+            return true;
+        }
+        let mut b = [0u8; 2048];
+        while let Ok(n) = c.datagram_recv(&mut b) {
+            c.datagram_send(&b[..n]).expect("echo datagram");
+        }
+        false
+    });
+    conn
+}
+
+#[test]
+fn server_datagrams() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let skey = TestKey::of(INTEROP_KEY_KINDS[0]);
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let cfg = our_config(Some(&skey), None, false);
+    let server = std::thread::spawn(move || run_our_datagram_echo_server(sock, cfg));
+    let qc = quinn_client_config(&skey, None);
+    rt.block_on(async move {
+        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep.set_default_client_config(qc);
+        let conn = ep
+            .connect(addr, "localhost")
+            .unwrap()
+            .await
+            .expect("quinn: connect");
+        // quinn's limit can exceed ours, which the echo must also respect.
+        let max = conn.max_datagram_size().expect("server enabled datagrams");
+        for len in datagram_sizes(max.min(1100)) {
+            let data = payload(len);
+            conn.send_datagram(data.clone().into()).unwrap();
+            let back = tokio::time::timeout(Duration::from_secs(5), conn.read_datagram())
+                .await
+                .expect("echo timed out")
+                .unwrap();
+            assert_eq!(&back[..], &data[..]);
+        }
+        conn.close(0u32.into(), b"bye");
+        ep.wait_idle().await;
+    });
+    let conn = server.join().unwrap();
+    assert_eq!(
+        conn.close_reason(),
+        Some(CloseReason::Peer { app: true, code: 0 })
+    );
+    let st = conn.stats();
+    assert_eq!((st.datagrams_sent, st.datagrams_received), (5, 5));
 }

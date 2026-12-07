@@ -54,6 +54,13 @@ impl ConnectionId {
     }
 }
 
+#[cfg(feature = "defmt")]
+impl defmt::Format for ConnectionId {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "{=[u8]:02x}", self.as_slice());
+    }
+}
+
 impl fmt::Debug for ConnectionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for b in self.as_slice() {
@@ -65,6 +72,7 @@ impl fmt::Debug for ConnectionId {
 
 /// Monotonic timestamp in microseconds. The origin is up to the caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default, Hash)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Instant(pub u64);
 
 impl Instant {
@@ -81,7 +89,7 @@ impl Instant {
         self.0
     }
     #[inline]
-    pub fn add_us(self, us: u64) -> Self {
+    pub const fn add_us(self, us: u64) -> Self {
         Self(self.0.saturating_add(us))
     }
     #[inline]
@@ -92,6 +100,7 @@ impl Instant {
 
 /// Opaque caller-assigned identifier of a local/remote network path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct PathId(pub u64);
 impl PathId {
     pub const INITIAL: Self = Self(0);
@@ -124,6 +133,7 @@ pub mod code {
 
 /// A connection-fatal transport error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct TransportError {
     pub code: u64,
     pub frame_type: u64,
@@ -154,6 +164,7 @@ impl TransportError {
 
 /// Errors returned from the public API.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Error {
     /// The output buffer is too small.
     BufferTooSmall,
@@ -174,6 +185,8 @@ pub enum Error {
     StopSending(u64),
     /// Nothing can be done right now (no buffer space / no data).
     WouldBlock,
+    /// The datagram exceeds [`Connection::datagram_max_size`](crate::Connection::datagram_max_size).
+    DatagramTooLarge,
     /// The connection is closed.
     Closed,
 }

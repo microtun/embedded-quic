@@ -9,7 +9,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use embedded_quic::{Config, Connection, Event, Identity, Instant, PeerAuth};
-use rand::{RngCore, rngs::OsRng};
+use rand::{TryRng, rngs::SysRng};
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::time::Duration;
@@ -19,7 +19,9 @@ const MESSAGE: &[u8] = b"hello from a tiny quic stack";
 const EXPECTED: &[u8] = b"HELLO FROM A TINY QUIC STACK";
 
 fn rng(buf: &mut [u8]) {
-    OsRng.fill_bytes(buf);
+    SysRng
+        .try_fill_bytes(buf)
+        .expect("OS randomness unavailable");
 }
 
 fn identity() -> Identity {
@@ -36,29 +38,14 @@ fn identity() -> Identity {
             feature = "ml-dsa-44"
         ))]
         let id = Some(Identity::from_ml_dsa_44_seed(k[..32].try_into().unwrap()));
-        #[cfg(all(
-            not(any(feature = "ml-dsa-87", feature = "ml-dsa-65", feature = "ml-dsa-44")),
-            feature = "ecdsa-p384"
-        ))]
+        #[cfg(all(not(ml_dsa), feature = "ecdsa-p384"))]
         let id = Identity::from_p384_secret(&k);
-        #[cfg(all(
-            not(any(
-                feature = "ml-dsa-87",
-                feature = "ml-dsa-65",
-                feature = "ml-dsa-44",
-                feature = "ecdsa-p384"
-            )),
-            feature = "ed25519"
-        ))]
+        #[cfg(all(not(ml_dsa), not(feature = "ecdsa-p384"), feature = "ed25519"))]
         let id = Some(Identity::from_ed25519_secret(k[..32].try_into().unwrap()));
         #[cfg(all(
-            not(any(
-                feature = "ml-dsa-87",
-                feature = "ml-dsa-65",
-                feature = "ml-dsa-44",
-                feature = "ecdsa-p384",
-                feature = "ed25519"
-            )),
+            not(ml_dsa),
+            not(feature = "ecdsa-p384"),
+            not(feature = "ed25519"),
             feature = "ecdsa-p256"
         ))]
         let id = Identity::from_p256_secret(k[..32].try_into().unwrap());
@@ -125,7 +112,7 @@ fn main() {
         .unwrap();
     let n = server_sock.recv(&mut buf).unwrap();
     server
-        .accept(&server_cfg, now(), &mut buf[..n], rng)
+        .accept(&server_cfg, now(), &mut buf[..n], None, rng)
         .unwrap();
     server_sock.set_nonblocking(true).unwrap();
     client_sock.set_nonblocking(true).unwrap();

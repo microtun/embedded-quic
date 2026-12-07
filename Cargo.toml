@@ -21,12 +21,13 @@ include = [
     "/tests/**",
 ]
 
-# Document all optional APIs, including the allocator-backed HeapStore.
+# Document all optional APIs, including HeapStore and defmt::Format.
+# The logging backends are mutually exclusive.
 [package.metadata.docs.rs]
-all-features = true
+features = ["all-algorithms", "alloc", "defmt"]
 
 [features]
-# Post-quantum by default.
+# Post-quantum by default, authenticated with raw public keys.
 default = ["x25519mlkem768", "ml-dsa-44", "chacha20-poly1305"]
 # Prefer allocator-backed collections over the fixed-capacity fallback.
 alloc = ["ml-kem?/alloc", "ml-dsa?/alloc"]
@@ -55,13 +56,44 @@ ml-dsa-44 = ["dep:ml-dsa"]
 ml-dsa-65 = ["dep:ml-dsa"]
 ml-dsa-87 = ["dep:ml-dsa"]
 
+# Log handshake progress, closes and dropped packets through `defmt`, and
+# derive `defmt::Format` for public types. Messages use the debug and trace
+# levels, so set DEFMT_LOG (for example `DEFMT_LOG=embedded_quic=debug`).
+defmt = ["dep:defmt", "defmt-or-log/defmt"]
+# Standard log facade; mutually exclusive with defmt.
+log = ["dep:log", "defmt-or-log/log"]
+
 # Symmetric encryption algorithms (independently selectable).
 # QUIC Initial and Retry always require AES-128-GCM.
 aes-128-gcm = []
 aes-256-gcm = []
 chacha20-poly1305 = ["dep:chacha20", "dep:chacha20poly1305"]
 
+# All cryptographic algorithms, independently of allocation and logging.
+all-algorithms = [
+    "secp256r1",
+    "secp384r1",
+    "x25519",
+    "secp256r1mlkem768",
+    "secp384r1mlkem1024",
+    "x25519mlkem768",
+    "ml-kem-768",
+    "ml-kem-1024",
+    "ecdsa-p256",
+    "ecdsa-p384",
+    "ed25519",
+    "ml-dsa-44",
+    "ml-dsa-65",
+    "ml-dsa-87",
+    "aes-128-gcm",
+    "aes-256-gcm",
+    "chacha20-poly1305",
+]
+
 [dependencies]
+der = { version = "0.8.3", default-features = false }
+spki = { version = "0.8.1", default-features = false }
+rand_core = { version = "0.10.1", default-features = false }
 heapless = { version = "0.9.4", default-features = false }
 curve25519-dalek = { version = "5.1", default-features = false, features = ["zeroize"], optional = true }
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"], optional = true }
@@ -76,11 +108,14 @@ hmac = { version = "0.13", default-features = false }
 p256 = { version = "0.14", default-features = false, optional = true }
 p384 = { version = "0.14", default-features = false, optional = true }
 subtle = { version = "2.6", default-features = false }
-ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize", "hazmat"], optional = true }
-ml-dsa = { version = "0.1.2", default-features = false, features = ["zeroize"], optional = true }
+ml-kem = { version = "0.3.7", default-features = false, features = ["zeroize", "hazmat"], optional = true }
+ml-dsa = { version = "0.1.3", default-features = false, features = ["zeroize"], optional = true }
+defmt = { version = "1", optional = true }
+defmt-or-log = { version = "0.2.3", default-features = false }
+log = { version = "0.4", default-features = false, optional = true }
 
 [build-dependencies]
-cfg_aliases = "0.2.1"
+cfg_aliases = "0.2.2"
 
 [dev-dependencies]
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
@@ -89,7 +124,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "aws_
 tokio = { version = "1", features = ["full"] }
 p256 = { version = "0.14", features = ["pkcs8", "alloc", "ecdsa", "ecdh", "arithmetic"] }
 p384 = { version = "0.14", default-features = false, features = ["pkcs8", "alloc", "ecdsa", "arithmetic"] }
-rand = "0.8"
+rand = "0.10"
 hex = "0.4"
 
 [[example]]

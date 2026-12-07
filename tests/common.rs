@@ -1,9 +1,9 @@
 #![allow(dead_code)]
 use embedded_quic::*;
-use rand::RngCore;
+use rand::Rng;
 
 pub fn rng(b: &mut [u8]) {
-    rand::thread_rng().fill_bytes(b)
+    rand::rng().fill_bytes(b)
 }
 
 /// Identity key types this build supports.
@@ -78,11 +78,18 @@ pub fn leak<T>(t: T) -> &'static T {
 
 pub type Conn = Connection<'static, 4, 2048>;
 
-pub type Pair = TunedPair<4, 2048, 48, 256>;
+pub type Pair = TunedPair<4, 2048, 48>;
 
-pub struct TunedPair<const S: usize, const B: usize, const P: usize, const M: usize> {
-    pub client: Box<Connection<'static, S, B, P, M>>,
-    pub server: Box<Connection<'static, S, B, P, M>>,
+/// `DC` and `DS` are the client's and server's datagram queue capacities.
+pub struct TunedPair<
+    const S: usize,
+    const B: usize,
+    const P: usize,
+    const DC: usize = 0,
+    const DS: usize = 0,
+> {
+    pub client: Box<Connection<'static, S, B, P, DC>>,
+    pub server: Box<Connection<'static, S, B, P, DS>>,
     pub server_cfg: &'static Config<'static>,
     pub now: Instant,
     pub accepted: bool,
@@ -92,14 +99,16 @@ pub struct TunedPair<const S: usize, const B: usize, const P: usize, const M: us
     pub datagrams: u64,
 }
 
-impl<const S: usize, const B: usize, const P: usize, const M: usize> TunedPair<S, B, P, M> {
+impl<const S: usize, const B: usize, const P: usize, const DC: usize, const DS: usize>
+    TunedPair<S, B, P, DC, DS>
+{
     pub fn new(client_cfg: &'static Config<'static>, server_cfg: &'static Config<'static>) -> Self {
-        let mut client = Box::new(Connection::<S, B, P, M>::new());
+        let mut client = Box::new(Connection::<S, B, P, DC>::new());
         let now = Instant::from_millis(1000);
         client.connect(client_cfg, now, rng).unwrap();
         Self {
             client,
-            server: Box::new(Connection::<S, B, P, M>::new()),
+            server: Box::new(Connection::<S, B, P, DS>::new()),
             server_cfg,
             now,
             accepted: false,
@@ -123,7 +132,7 @@ impl<const S: usize, const B: usize, const P: usize, const M: usize> TunedPair<S
             let mut d = buf[..n].to_vec();
             if !self.accepted {
                 self.server
-                    .accept(self.server_cfg, self.now, &mut d, rng)
+                    .accept(self.server_cfg, self.now, &mut d, None, rng)
                     .unwrap();
                 self.accepted = true;
             } else {
@@ -159,10 +168,11 @@ impl<const S: usize, const B: usize, const P: usize, const M: usize> TunedPair<S
             }
             if !moved {
                 let mut t = self.now.add_us(5_000);
-                for c in [&self.client, &self.server] {
-                    if let Some(x) = c.poll_timeout()
-                        && x < t
-                    {
+                for x in [self.client.poll_timeout(), self.server.poll_timeout()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if x < t {
                         t = x.max(self.now);
                     }
                 }

@@ -1,0 +1,1078 @@
+//! Connection regression tests.
+
+use super::*;
+
+static ALPN: [&[u8]; 1] = [b"regression"];
+static CFG: Config<'static> = Config::new(&ALPN);
+
+fn established() -> Connection<'static, 1, 64> {
+    established_with::<48>()
+}
+
+fn established_with<const P: usize>() -> Connection<'static, 1, 64, P> {
+    established_full::<P, 0>()
+}
+
+fn established_full<const P: usize, const D: usize>() -> Connection<'static, 1, 64, P, D> {
+    let mut c = Connection::new();
+    c.cfg = Some(&CFG);
+    c.state = State::Established;
+    c.handshake.address_validated = true;
+    c.handshake.peer_validated_us = true;
+    c.handshake.confirmed = true;
+    let suite = crypto::CIPHER_SUITES[0];
+    c.app = Some(AppKeys::new(
+        Version::V1,
+        TrafficSecret::from_slice(suite, &[1; crypto::MAX_HASH_LEN][..suite.hash_len()]),
+        TrafficSecret::from_slice(suite, &[2; crypto::MAX_HASH_LEN][..suite.hash_len()]),
+    ));
+    c.tls.set_complete_for_test(false);
+    c.recovery.cc = NewReno::new();
+    c.recovery.rtt = Rtt::new(1000);
+    c
+}
+
+#[test]
+fn chosen_version_validation() {
+    let mut c = Connection::<1, 64>::new();
+    assert!(c.validate_peer_version(None).is_ok()); // legacy v1
+    c.version = Version::V2;
+    assert!(
+        c.validate_peer_version(Some(VersionInformation::local(Version::V2, false)))
+            .is_ok()
+    );
+    assert_eq!(
+        c.validate_peer_version(Some(VersionInformation::local(Version::V1, false)))
+            .unwrap_err()
+            .code,
+        code::VERSION_NEGOTIATION_ERROR
+    );
+    assert_eq!(
+        c.validate_peer_version(None).unwrap_err().code,
+        code::VERSION_NEGOTIATION_ERROR
+    );
+}
+
+#[test]
+fn probing_only_and_wrong_response_do_not_promote_candidate() {
+    let mut c = established();
+    c.path.rx_path = PathId(1);
+    c.path.rx_datagram_len = MAX_DATAGRAM;
+    let dcid = ConnectionId::new(&[8; 8]).unwrap();
+    c.path.active_rx_cid = dcid;
+    let mut challenge = [4; 9];
+    challenge[0] = frame::ty::PATH_CHALLENGE as u8;
+    c.on_path_packet(Instant(1), dcid, 1, &challenge).unwrap();
+    assert_eq!(c.active_path(), PathId::INITIAL);
+    let mut out = [0; MAX_DATAGRAM];
+    assert_eq!(c.poll_path_probe(Instant(1), &mut out), Some(MAX_DATAGRAM));
+    let (token, padded) = c.path.candidate.unwrap().tokens[0].unwrap();
+    assert!(padded);
+    let mut response = [0; 9];
+    response[0] = frame::ty::PATH_RESPONSE as u8;
+    response[1..].copy_from_slice(&token);
+    response[1] ^= 1;
+    c.on_path_packet(Instant(2), dcid, 2, &response).unwrap();
+    assert!(!c.path.candidate.unwrap().mtu_validated);
+    response[1] ^= 1;
+    c.on_path_packet(Instant(3), dcid, 3, &response).unwrap();
+    assert!(c.path.candidate.unwrap().mtu_validated);
+    assert_eq!(
+        c.active_path(),
+        PathId::INITIAL,
+        "probing alone must not migrate"
+    );
+    c.on_path_packet(Instant(4), dcid, 4, &[frame::ty::PING as u8])
+        .unwrap();
+    assert_eq!(c.active_path(), PathId(1));
+    assert_eq!(c.candidate_path(), None);
+}
+
+#[test]
+fn stale_crypto_allows_duplicates_not_new_data() {
+    let mut c = established();
+    c.crypto_rx_off[Initial.index()] = 10;
+    c.crypto_rx_off[Handshake.index()] = 20;
+    assert!(c.on_crypto(Instant(0), Initial, 9, &[1]).is_ok());
+    assert!(c.on_crypto(Instant(0), Handshake, 18, &[1, 2]).is_ok());
+    assert_eq!(
+        c.on_crypto(Instant(0), Initial, 9, &[1, 2])
+            .unwrap_err()
+            .code,
+        code::PROTOCOL_VIOLATION
+    );
+    assert_eq!(
+        c.on_crypto(Instant(0), Handshake, 20, &[1])
+            .unwrap_err()
+            .code,
+        code::PROTOCOL_VIOLATION
+    );
+}
+
+#[test]
+fn excess_crypto_at_level_transition_is_protocol_violation() {
+    let mut client_cfg = Config::new(&ALPN);
+    client_cfg.peer_auth = PeerAuth::InsecureAcceptAnyServer;
+    let mut client = Connection::<1, 64>::new();
+    client
+        .connect(&client_cfg, Instant(0), |b| b.fill(7))
+        .unwrap();
+    let n = client.crypto_send[Initial.index()].written() as usize;
+    let mut flight = [0u8; CRYPTO_SEND + 1];
+    client.crypto_send[Initial.index()].copy_out(0, &mut flight[..n]);
+
+    let identity = crate::auth::test_identity(9);
+    let mut server_cfg = Config::new(&ALPN);
+    crate::auth::test_serve(&mut server_cfg, &identity);
+    let mut server = Connection::<1, 64>::new();
+    server.reinit(&server_cfg, false, Instant(0)).unwrap();
+    server.encode_local_tp().unwrap();
+    server.tls.start_server([8; 32], [9; 32]);
+    // The extra byte can be contiguous or separated by a gap; either
+    // must be rejected when the Initial CRYPTO level is closed.
+    server
+        .on_crypto(Instant(0), Initial, n as u64 + 2, &[1])
+        .unwrap();
+    let err = server
+        .on_crypto(Instant(0), Initial, 0, &flight[..n])
+        .unwrap_err();
+    assert_eq!(err.code, code::PROTOCOL_VIOLATION);
+    assert_eq!(err.reason, "extra handshake data");
+}
+
+#[test]
+fn post_handshake_crypto_reassembles_and_rejects_forbidden_messages() {
+    let mut c = established();
+    c.is_client = true;
+    c.tls.set_complete_for_test(true);
+    // Two well-formed tickets; the second is coalesced with the tail
+    // of the first, and the first header arrives out of order.
+    let ticket = [4, 0, 0, 14, 0, 0, 0, 60, 0, 0, 0, 0, 0, 0, 1, 7, 0, 0];
+    let mut both = [0u8; 36];
+    both[..18].copy_from_slice(&ticket);
+    both[18..].copy_from_slice(&ticket);
+    c.on_crypto(Instant(0), Application, 2, &both[2..]).unwrap();
+    assert_eq!(c.crypto_rx_off[Application.index()], 0);
+    c.on_crypto(Instant(0), Application, 0, &both[..4]).unwrap();
+    assert_eq!(c.crypto_rx_off[Application.index()], 36);
+    assert!(!c.crypto_rx.has_unconsumed());
+    c.on_crypto(Instant(0), Application, 0, &ticket).unwrap();
+    assert_eq!(c.crypto_rx_off[Application.index()], 36);
+    c.on_crypto(Instant(0), Application, 36, &[13, 0]).unwrap();
+    let err = c
+        .on_crypto(Instant(0), Application, 38, &[0, 3, 0, 0, 0])
+        .unwrap_err();
+    assert_eq!(err.code, code::PROTOCOL_VIOLATION);
+}
+
+#[test]
+fn tls_key_update_is_forbidden_in_both_roles() {
+    for is_client in [true, false] {
+        let mut c = established();
+        c.is_client = is_client;
+        c.tls.set_complete_for_test(is_client);
+        let err = c
+            .on_crypto(Instant(0), Application, 0, &[24, 0, 0, 1, 0])
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            code::CRYPTO_ERROR + crate::tls::alert::UNEXPECTED_MESSAGE as u64
+        );
+    }
+}
+
+#[test]
+fn post_handshake_crypto_is_bounded() {
+    let mut c = established();
+    c.is_client = true;
+    c.tls.set_complete_for_test(true);
+    let err = c
+        .on_crypto(Instant(0), Application, CRYPTO_RECV as u64, &[1])
+        .unwrap_err();
+    assert_eq!(err.code, code::CRYPTO_BUFFER_EXCEEDED);
+    // Declared body is a whole receive window, plus a four-byte header.
+    let len = (CRYPTO_RECV as u32).to_be_bytes();
+    let err = c
+        .on_crypto(Instant(0), Application, 0, &[4, len[1], len[2], len[3]])
+        .unwrap_err();
+    assert_eq!(err.code, code::CRYPTO_BUFFER_EXCEEDED);
+}
+
+// Authenticate with the actual next receive key, bypassing only header
+// protection, to exercise the update gate rather than forging state.
+fn receive_next_phase(
+    c: &mut Connection<'_, 1, 64>,
+    pn: u64,
+    corrupt: bool,
+) -> Result<(), PacketError> {
+    let a = c.app.as_ref().unwrap();
+    let first = 0x40 | (((!a.rx_phase) as u8) << 2);
+    let header = [first];
+    let mut payload = [1u8]; // PING
+    let mut tag = a.next_rx.seal(pn, &header, &mut payload);
+    if corrupt {
+        tag[0] ^= 1;
+    }
+    c.open_1rtt(Instant(1), first, pn, &header, &mut payload, &tag)
+}
+
+#[test]
+fn reordered_key_generation_boundaries() {
+    let mut c = established();
+    fn current(c: &mut Connection<'_, 1, 64>, pn: u64) -> Result<(), PacketError> {
+        let a = c.app.as_ref().unwrap();
+        let first = 0x40 | ((a.rx_phase as u8) << 2);
+        let header = [first];
+        let mut payload = [1];
+        let tag = a.rx.seal(pn, &header, &mut payload);
+        c.open_1rtt(Instant(1), first, pn, &header, &mut payload, &tag)
+    }
+    assert!(current(&mut c, 5).is_ok());
+    assert!(matches!(receive_next_phase(&mut c, 4, false),
+        Err(PacketError::Fatal(e)) if e.code == code::KEY_UPDATE_ERROR));
+    assert!(receive_next_phase(&mut c, 10, false).is_ok());
+    assert!(current(&mut c, 8).is_ok());
+    assert_eq!(c.app.as_ref().unwrap().rx_phase_first_pn, 8);
+    assert_eq!(c.app.as_ref().unwrap().rx_phase_max_pn, Some(10));
+    // A delayed old-generation packet extends the known old boundary.
+    let a = c.app.as_ref().unwrap();
+    let first = 0x40 | (((!a.rx_phase) as u8) << 2);
+    let mut payload = [1];
+    let tag = a.prev_rx.as_ref().unwrap().seal(7, &[first], &mut payload);
+    assert!(
+        c.open_1rtt(Instant(2), first, 7, &[first], &mut payload, &tag)
+            .is_ok()
+    );
+    assert!(matches!(current(&mut c, 6),
+        Err(PacketError::Fatal(e)) if e.code == code::KEY_UPDATE_ERROR));
+    assert_eq!(c.stats.key_updates, 1);
+}
+
+#[test]
+fn fragmenting_stream_frame_drops_packet_unacknowledged() {
+    let mut c = established();
+    c.stream_limits.local_max[1] = 1;
+    c.flow.local_max = 64;
+    let id = StreamId::new(0, false, true);
+    // Isolated one-byte islands fill the receive buffer's range set.
+    for i in 0..crate::stream::RANGES as u64 {
+        assert_eq!(
+            c.on_stream(id.0, 1 + 2 * i, &[1], false).unwrap(),
+            Reassembly::Stored
+        );
+    }
+    let recvd = c.flow.recvd;
+    let island = 1 + 2 * crate::stream::RANGES as u64;
+    assert_eq!(
+        c.on_stream(id.0, island, &[1], false).unwrap(),
+        Reassembly::Fragmented
+    );
+    assert_eq!(c.flow.recvd, recvd, "refused data must not be accounted");
+    // A packet carrying it is dropped before its packet number is recorded.
+    let mut payload = [0u8; 8];
+    let mut w = Writer::new(&mut payload);
+    w.varint(frame::ty::STREAM | 0x04).unwrap(); // OFF bit
+    w.varint(id.0).unwrap();
+    w.varint(island).unwrap();
+    w.u8(1).unwrap();
+    let n = w.len();
+    assert!(matches!(
+        c.process_frames(Instant(0), Application, &payload[..n]),
+        Err(PacketError::Drop(DropReason::Fragmented))
+    ));
+    // Data that extends an existing island is still accepted.
+    assert_eq!(
+        c.on_stream(id.0, 0, &[1], false).unwrap(),
+        Reassembly::Stored
+    );
+    assert_eq!(c.stream_read(id, &mut [0; 4]), Ok((2, false)));
+}
+
+#[test]
+fn reset_stream_final_size_survives_slot_reuse() {
+    let mut c = established();
+    c.stream_limits.local_max[1] = 1;
+    c.flow.local_max = 64;
+    let id = StreamId::new(0, false, true);
+    c.on_reset_stream(id.0, 7, 10).unwrap();
+    assert_eq!(
+        c.on_stream(id.0, 10, &[1], false).unwrap_err().code,
+        code::FINAL_SIZE_ERROR
+    );
+    assert_eq!(
+        c.on_stream(id.0, 5, &[], true).unwrap_err().code,
+        code::FINAL_SIZE_ERROR
+    );
+    c.on_stream(id.0, 0, &[1; 10], true).unwrap();
+    assert_eq!(c.stream_read(id, &mut [0; 1]), Err(Error::StreamReset(7)));
+    while c.poll_event().is_some() {}
+    assert!(c.find_stream(id.0).is_none());
+    assert_eq!(
+        c.on_stream(id.0, 11, &[], false).unwrap_err().code,
+        code::FINAL_SIZE_ERROR
+    );
+    assert_eq!(
+        c.on_reset_stream(id.0, 7, 9).unwrap_err().code,
+        code::FINAL_SIZE_ERROR
+    );
+    c.on_reset_stream(id.0, 7, 10).unwrap();
+}
+
+#[test]
+fn reset_token_is_bound_to_candidate_and_retired_on_abandon() {
+    let mut c = established();
+    c.dcid = ConnectionId::new(&[1; 8]).unwrap();
+    c.peer_cids.reset_token = Some([8; RESET_TOKEN_LEN]);
+    c.peer_cids.spare = Some((1, ConnectionId::new(&[2; 8]).unwrap(), [9; RESET_TOKEN_LEN]));
+    let path = PathId(1);
+    let mut candidate = CandidatePath::new(path, false, c.dcid, true, Instant(0), 1000);
+    candidate.fresh_seq = Some(1);
+    candidate.tx = 100;
+    c.path.candidate = Some(candidate);
+    let mut reset = [0x40; 32];
+    reset[32 - RESET_TOKEN_LEN..].fill(9);
+    assert!(!c.try_stateless_reset(Instant(1), c.path.active, &reset));
+    c.abandon_candidate(Instant(2));
+    assert!(!c.try_stateless_reset(Instant(3), path, &reset));
+    assert!(c.peer_cids.spare.is_none());
+    assert!(c.peer_cids.retired.contains(1));
+    // New candidate with another actually used CID.
+    c.peer_cids.spare = Some((
+        2,
+        ConnectionId::new(&[3; 8]).unwrap(),
+        [10; RESET_TOKEN_LEN],
+    ));
+    candidate.fresh_seq = Some(2);
+    c.path.candidate = Some(candidate);
+    reset[32 - RESET_TOKEN_LEN..].fill(10);
+    assert!(c.try_stateless_reset(Instant(4), path, &reset));
+    assert_eq!(c.close_reason(), Some(CloseReason::StatelessReset));
+}
+
+#[test]
+fn cid_retransmission_requires_same_token() {
+    let mut c = established();
+    c.dcid = ConnectionId::new(&[1; 8]).unwrap();
+    c.on_new_cid(1, 0, &[2; 8], [3; RESET_TOKEN_LEN]).unwrap();
+    c.on_new_cid(1, 0, &[2; 8], [3; RESET_TOKEN_LEN]).unwrap();
+    assert_eq!(
+        c.on_new_cid(1, 0, &[2; 8], [4; RESET_TOKEN_LEN])
+            .unwrap_err()
+            .code,
+        code::PROTOCOL_VIOLATION
+    );
+}
+
+#[test]
+fn pacing_bounds_burst_and_exempts_real_pto() {
+    let mut c = established();
+    let mut out = [0; MAX_DATAGRAM];
+    let now = Instant(1000);
+    for _ in 0..PACING_BURST {
+        c.timers.keepalive_pending = true;
+        assert!(c.poll_transmit(now, &mut out).is_some());
+    }
+    c.timers.keepalive_pending = true;
+    assert!(c.poll_transmit(now, &mut out).is_none());
+    let next = c.recovery.pacing_at.unwrap();
+    assert!(next > now);
+    assert_eq!(c.poll_timeout(), Some(next));
+    c.spaces[Application.index()].probes = 1;
+    assert!(c.poll_transmit(now, &mut out).is_some());
+    assert_eq!(c.spaces[Application.index()].probes, 0);
+    c.timers.keepalive_pending = true;
+    c.handle_timeout(next);
+    assert!(c.poll_transmit(next, &mut out).is_some());
+}
+
+#[test]
+fn keepalive_uses_ordinary_congestion_budget() {
+    static KEEPALIVE_CFG: Config<'static> = {
+        let mut cfg = Config::new(&ALPN);
+        cfg.keep_alive_ms = 1;
+        cfg
+    };
+    let mut c = established();
+    c.cfg = Some(&KEEPALIVE_CFG);
+    c.recovery.cc.window = 0;
+    let now = Instant(1000);
+    c.handle_timeout(now);
+    assert!(c.timers.keepalive_pending);
+    assert_eq!(c.spaces[Application.index()].probes, 0);
+    assert!(c.poll_transmit(now, &mut [0; MAX_DATAGRAM]).is_none());
+    c.recovery.cc.window = recovery::INITIAL_WINDOW;
+    assert!(c.poll_transmit(now, &mut [0; MAX_DATAGRAM]).is_some());
+    assert!(!c.timers.keepalive_pending);
+}
+
+#[test]
+fn failed_handshake_closing_is_bounded_by_deadline() {
+    let mut c = established();
+    c.state = State::Handshake;
+    c.handshake.deadline = Some(Instant(100));
+    c.fail(Instant(90), TransportError::internal("test"));
+    assert_eq!(c.poll_timeout(), Some(Instant(100)));
+    c.handle_timeout(Instant(100));
+    assert!(c.is_closed());
+}
+
+#[test]
+fn consecutive_peer_key_updates_need_ack() {
+    let mut c = established();
+    assert!(receive_next_phase(&mut c, 10, false).is_ok());
+    assert!(c.app.as_ref().unwrap().rx_update_unacked);
+    assert!(matches!(
+        receive_next_phase(&mut c, 11, true),
+        Err(PacketError::Drop(DropReason::DecryptionFailed))
+    ));
+    assert!(
+        matches!(receive_next_phase(&mut c, 11, false), Err(PacketError::Fatal(e)) if e.code == code::KEY_UPDATE_ERROR)
+    );
+    assert_eq!(c.stats.key_updates, 1);
+}
+
+#[test]
+fn ack_of_current_phase_allows_another_peer_update() {
+    let mut c = established();
+    assert!(receive_next_phase(&mut c, 10, false).is_ok());
+    let mut out = [0u8; MAX_DATAGRAM];
+    // An ACK for an older packet does not confirm the update.
+    assert!(c.spaces[Application.index()].rx.insert(9, 10));
+    c.spaces[Application.index()].ack_unsent = true;
+    c.spaces[Application.index()].ack_now = true;
+    assert!(c.poll_transmit(Instant(2), &mut out).is_some());
+    assert!(c.app.as_ref().unwrap().rx_update_unacked);
+    // ACK a packet in the new phase, using updated send keys.
+    assert!(c.spaces[Application.index()].rx.insert(10, 11));
+    c.spaces[Application.index()].ack_unsent = true;
+    c.spaces[Application.index()].ack_now = true;
+    assert!(c.poll_transmit(Instant(3), &mut out).is_some());
+    assert!(!c.app.as_ref().unwrap().rx_update_unacked);
+    assert!(receive_next_phase(&mut c, 11, false).is_ok());
+    assert_eq!(c.stats.key_updates, 2);
+}
+
+#[test]
+fn local_key_update_response_is_not_a_second_peer_update() {
+    let mut c = established();
+    c.app.as_mut().unwrap().tx_phase_acked = true;
+    c.initiate_key_update().unwrap();
+    assert!(receive_next_phase(&mut c, 10, false).is_ok());
+    assert!(!c.app.as_ref().unwrap().rx_update_unacked);
+    assert_eq!(
+        c.app.as_ref().unwrap().tx_phase,
+        c.app.as_ref().unwrap().rx_phase
+    );
+}
+
+#[test]
+fn invalid_client_sni_rejected_before_rng() {
+    let mut cfg = Config::new(&ALPN);
+    cfg.peer_auth = PeerAuth::InsecureAcceptAnyServer;
+    cfg.server_name = Some("example.com.");
+    let mut c = Connection::<1, 64>::new();
+    assert_eq!(
+        c.connect(&cfg, Instant(0), |_| -> () {
+            panic!("RNG called for invalid config")
+        }),
+        Err(Error::InvalidConfig("invalid SNI hostname"))
+    );
+}
+
+#[test]
+fn ack_history_keeps_latest_send_times_when_full() {
+    let mut c = established();
+    for i in 1..=MAX_SENT {
+        c.record_ack_time(Instant(i as u64));
+    }
+    c.record_ack_time(Instant(0));
+    assert_eq!(c.recovery.ack_history_floor, Some(Instant(0)));
+    assert_eq!(c.recovery.ack_history.len(), MAX_SENT);
+    assert!(c.recovery.ack_history.contains(&Instant(1)));
+    c.record_ack_time(Instant(MAX_SENT as u64 + 1));
+    assert_eq!(c.recovery.ack_history_floor, Some(Instant(1)));
+    assert!(!c.recovery.ack_history.contains(&Instant(1)));
+    assert!(
+        c.recovery
+            .ack_history
+            .contains(&Instant(MAX_SENT as u64 + 1))
+    );
+}
+
+#[test]
+fn ack_history_can_exceed_u8_capacity() {
+    let mut c = established_with::<300>();
+    for i in 0..300 {
+        c.record_ack_time(Instant(i));
+    }
+    assert_eq!(c.recovery.ack_history.len(), 300);
+    c.record_ack_time(Instant(300));
+    assert_eq!(c.recovery.ack_history.len(), 300);
+    assert_eq!(c.recovery.ack_history_floor, Some(Instant(0)));
+    assert!(c.recovery.ack_history.contains(&Instant(300)));
+}
+
+#[test]
+fn retirement_queue_preserves_fifo_after_pop_and_requeue() {
+    let mut c = established();
+    c.peer_cids.retire_outstanding = 3;
+    c.requeue_retire(10);
+    c.requeue_retire(20);
+    c.requeue_retire(30);
+    let mut out = [0; 8];
+    let mut w = Writer::new(&mut out);
+    let mut rec = SentPacket::EMPTY;
+    c.write_app_frames(&mut w, &mut rec);
+    assert_eq!(rec.ctrl & ctrl::RETIRE_CID, 0);
+    assert_eq!(c.peer_cids.retire_queue.front(), Some(&10));
+    let mut out = [0; 9];
+    let mut w = Writer::new(&mut out);
+    c.write_app_frames(&mut w, &mut rec);
+    assert_eq!(rec.retire_seq, 10);
+    assert_ne!(rec.ctrl & ctrl::RETIRE_CID, 0);
+    c.requeue_retire(10); // lost in flight
+    assert!(c.peer_cids.retire_queue.iter().copied().eq([20, 30, 10]));
+    assert_eq!(c.peer_cids.retire_outstanding, 3);
+}
+
+#[test]
+fn retirement_queue_rejects_new_entries_at_capacity() {
+    let mut c = established();
+    for seq in 0..RETIRE_LIMIT as u64 {
+        c.queue_retire(seq).unwrap();
+    }
+    assert_eq!(
+        c.queue_retire(RETIRE_LIMIT as u64).unwrap_err().code,
+        code::CONNECTION_ID_LIMIT_ERROR
+    );
+    assert_eq!(c.peer_cids.retire_outstanding as usize, RETIRE_LIMIT);
+    assert!(
+        c.peer_cids
+            .retire_queue
+            .iter()
+            .copied()
+            .eq(0..RETIRE_LIMIT as u64)
+    );
+}
+
+#[test]
+fn stream_frames_respect_packet_range_capacity() {
+    let mut c = Connection::<4, 64, 48>::new();
+    c.flow.peer_max = 64;
+    for (i, stream) in c.streams.iter_mut().enumerate() {
+        stream.init((i * 4) as u64, true, true, 64);
+        assert_eq!(stream.send.write(&[i as u8]), 1);
+    }
+    let mut out = [0; MAX_DATAGRAM];
+    let mut w = Writer::new(&mut out);
+    let mut rec = SentPacket::EMPTY;
+    c.write_app_frames(&mut w, &mut rec);
+    assert_eq!(rec.ranges.len(), recovery::RANGES_PER_PACKET);
+    assert_eq!(c.flow.sent, recovery::RANGES_PER_PACKET as u64);
+
+    let mut w = Writer::new(&mut out);
+    let mut rec = SentPacket::EMPTY;
+    c.write_app_frames(&mut w, &mut rec);
+    assert_eq!(rec.ranges.len(), 1);
+    assert_eq!(c.flow.sent, 4);
+}
+
+#[test]
+fn full_normal_table_still_sends_pto_probe() {
+    check_pto_reserve::<20>();
+    check_pto_reserve::<48>();
+    check_pto_reserve::<300>();
+}
+
+fn check_pto_reserve<const P: usize>() {
+    let mut c = established_with::<P>();
+    // Isolate tracking capacity from the congestion window for this test.
+    c.recovery.cc.window = (P as u64 + 1) * MAX_DATAGRAM as u64;
+    let normal = P - PTO_RESERVE;
+    for (i, p) in c.recovery.sent[..normal].iter_mut().enumerate() {
+        *p = SentPacket {
+            used: true,
+            space: Application,
+            ack_eliciting: true,
+            size: 100,
+            pn: i as u64,
+            time: Instant(1000),
+            ..SentPacket::EMPTY
+        };
+        c.recovery.cc.on_sent(100);
+    }
+    c.spaces[Application.index()].next_pn = normal as u64;
+    assert!(!c.can_send_ack_eliciting(Application));
+    c.on_loss_timeout(Instant(10_000));
+    assert!(c.can_send_ack_eliciting(Application));
+    let mut out = [0; MAX_DATAGRAM];
+    assert!(c.poll_transmit(Instant(10_000), &mut out).is_some());
+    assert_eq!(
+        c.recovery.sent.iter().filter(|p| p.used).count(),
+        normal + 1
+    );
+    assert_eq!(c.stats.packets_lost, 0);
+    // ACK the probe; older outstanding packets can now be declared lost.
+    let mut ack = [0; 32];
+    let mut w = Writer::new(&mut ack);
+    let pn = normal as u64;
+    frame::write_ack(&mut w, core::iter::once(pn..pn + 1), 0, 32).unwrap();
+    let mut r = Reader::new(w.written());
+    let (Frame::Ack(a), _) = frame::parse(&mut r).unwrap() else {
+        panic!()
+    };
+    c.on_ack(Instant(20_000), Application, &a).unwrap();
+    assert!(c.recovery.sent[..normal].iter().any(|p| !p.used));
+    assert!(c.can_send_ack_eliciting(Application));
+}
+
+#[test]
+fn total_probe_reserve_exhaustion_closes_without_declaring_loss() {
+    let mut c = established();
+    c.recovery.sent.iter_mut().for_each(|p| {
+        *p = SentPacket {
+            used: true,
+            space: Application,
+            ack_eliciting: true,
+            size: 100,
+            time: Instant(1000),
+            ..SentPacket::EMPTY
+        }
+    });
+    c.on_loss_timeout(Instant(10_000));
+    assert_eq!(c.state, State::Closing);
+    assert_eq!(c.stats.packets_lost, 0);
+    assert_eq!(c.stats().recovery_capacity_exhaustions, 1);
+}
+
+#[test]
+fn zero_length_fin_is_observable_and_retired_slot_references_are_cleared() {
+    let mut c = established();
+    c.streams[0].init(2, false, true, 0);
+    c.streams[0].recv.fin_size = Some(0);
+    c.streams[0].events.set(StreamEvent::Readable, true);
+    c.recovery.sent[0].used = true;
+    c.recovery.sent[0].reset = 1;
+    c.recovery.sent[0].stop = 1;
+    c.recovery.sent[0].max_stream_data = 1;
+    assert_eq!(c.poll_event(), Some(Event::StreamReadable(StreamId(2))));
+    assert!(c.streams[0].active);
+    assert_eq!(c.stream_read(StreamId(2), &mut []), Ok((0, true)));
+    assert!(!c.streams[0].active);
+    assert_eq!(
+        (
+            c.recovery.sent[0].reset,
+            c.recovery.sent[0].stop,
+            c.recovery.sent[0].max_stream_data
+        ),
+        (0, 0, 0)
+    );
+}
+
+#[test]
+fn stream_controls_are_not_partially_serialized() {
+    let mut c = established();
+    let s = &mut c.streams[0];
+    s.init(1 << 30, true, true, 64);
+    s.reset = Some(LocalReset {
+        code: crate::codec::VARINT_MAX,
+        final_size: crate::codec::VARINT_MAX,
+        delivery: Delivery::Pending,
+    });
+    s.stop = Some(LocalStop {
+        code: crate::codec::VARINT_MAX,
+        delivery: Delivery::Pending,
+    });
+    s.msd_pending = true;
+    let mut rec = SentPacket::EMPTY;
+    let mut out = [0; 25];
+    let mut w = Writer::new(&mut out);
+    c.write_app_frames(&mut w, &mut rec);
+    let mut r = Reader::new(w.written());
+    assert!(matches!(
+        frame::parse(&mut r),
+        Ok((Frame::ResetStream { .. }, _))
+    ));
+    assert!(r.is_empty());
+    assert_eq!(rec.reset, 1);
+    assert_eq!(rec.stop, 0);
+    assert!(c.streams[0].stop_pending());
+    assert!(c.streams[0].msd_pending);
+}
+
+#[test]
+fn acknowledged_packet_inside_loss_interval_prevents_persistent_congestion() {
+    let mut c = established();
+    c.recovery.rtt.update(1000, 0, true, 0);
+    c.recovery.first_rtt_sample_at = Some(Instant(1));
+    c.recovery.peer_max_ack_delay_us = 0;
+    c.spaces[Application.index()].largest_acked = Some(3);
+    for (i, t) in [1000, 10_000].into_iter().enumerate() {
+        c.recovery.sent[i] = SentPacket {
+            used: true,
+            space: Application,
+            ack_eliciting: true,
+            size: 100,
+            pn: i as u64,
+            time: Instant(t),
+            ..SentPacket::EMPTY
+        };
+        c.recovery.cc.on_sent(100);
+    }
+    c.record_ack_time(Instant(5000));
+    c.detect_lost(Instant(30_000), Application);
+    assert_eq!(c.stats.packets_lost, 2);
+    assert!(c.recovery.cc.window > recovery::MIN_WINDOW);
+}
+
+#[test]
+fn aead_limit_closes_before_encrypting_with_exhausted_key() {
+    let mut c = established();
+    c.app.as_mut().unwrap().tx_phase_count = AEAD_CONFIDENTIALITY_LIMIT - 1;
+    let mut out = [0; MAX_DATAGRAM];
+    assert!(c.poll_transmit(Instant(1000), &mut out).is_some());
+    assert!(
+        matches!(c.close_reason(), Some(CloseReason::LocalError(e)) if e.code == code::AEAD_LIMIT_REACHED)
+    );
+    assert_eq!(
+        c.app.as_ref().unwrap().tx_phase_count,
+        AEAD_CONFIDENTIALITY_LIMIT
+    );
+    c.close.send_pending = true;
+    assert!(c.poll_transmit(Instant(1001), &mut out).is_none());
+}
+
+fn track_sent(c: &mut Connection<'static, 1, 64>, pn: u64, t: u64) -> usize {
+    let i = c.recovery.sent.iter().position(|p| !p.used).unwrap();
+    c.recovery.sent[i] = SentPacket {
+        used: true,
+        space: Application,
+        ack_eliciting: true,
+        size: MAX_DATAGRAM as u16,
+        pn,
+        time: Instant(t),
+        ..SentPacket::EMPTY
+    };
+    c.recovery.cc.on_sent(MAX_DATAGRAM as u64);
+    i
+}
+
+#[test]
+fn idle_sender_is_app_limited_and_window_does_not_grow() {
+    let mut c = established();
+    let mut out = [0; MAX_DATAGRAM];
+    while c.poll_transmit(Instant(1000), &mut out).is_some() {}
+    assert!(c.recovery.cc.app_limited);
+    let window = c.recovery.cc.window;
+    let i = track_sent(&mut c, 1000, 1000);
+    c.on_packet_acked(i);
+    assert_eq!(c.recovery.cc.window, window);
+}
+
+#[test]
+fn cwnd_blocked_sender_grows_window() {
+    let mut c = established();
+    let mut out = [0; MAX_DATAGRAM];
+    c.timers.keepalive_pending = true;
+    c.recovery.cc.in_flight = c.recovery.cc.window;
+    assert!(c.poll_transmit(Instant(1000), &mut out).is_none());
+    assert!(!c.recovery.cc.app_limited);
+    let window = c.recovery.cc.window;
+    let i = track_sent(&mut c, 1000, 1000);
+    c.on_packet_acked(i);
+    assert!(c.recovery.cc.window > window);
+}
+
+#[test]
+fn pacing_blocked_sender_is_not_app_limited() {
+    let mut c = established();
+    let mut out = [0; MAX_DATAGRAM];
+    c.recovery.cc.app_limited = true;
+    c.timers.keepalive_pending = true;
+    c.recovery.pacing_credit = 0;
+    c.recovery.pacing_at = Some(Instant(5000));
+    assert!(c.recovery.cc.available() >= MAX_DATAGRAM as u64);
+    assert!(c.poll_transmit(Instant(1000), &mut out).is_none());
+    assert!(!c.recovery.cc.app_limited);
+}
+
+#[test]
+fn rng_rejection_and_default_client_auth() {
+    let mut c = Connection::<1, 64>::new();
+    assert!(matches!(
+        c.connect(&CFG, Instant(0), |b| b.fill(7)),
+        Err(Error::InvalidConfig(_))
+    ));
+    // The seed is also the P-256 scalar, so zero is resampled.
+    let mut scalar = [0; 32];
+    let mut retries = 0;
+    assert!(valid_scalar(&mut scalar, &mut |b: &mut [u8]| {
+        retries += 1;
+        b.fill(7);
+    }));
+    assert_eq!(retries, usize::from(cfg!(feature = "secp256r1")));
+    let mut scalar = [0; 32];
+    assert_eq!(
+        valid_scalar(&mut scalar, &mut |b: &mut [u8]| b.fill(0)),
+        !cfg!(feature = "secp256r1")
+    );
+}
+
+#[test]
+fn fallible_entropy_closes_and_clears_keys() {
+    let cfg = Config {
+        peer_auth: PeerAuth::InsecureAcceptAnyServer,
+        ..Config::new(&ALPN)
+    };
+    for fail_at in [0, 1] {
+        let mut c = Connection::<1, 64>::new();
+        let mut calls = 0;
+        let result = c.connect(&cfg, Instant(0), |bytes| {
+            bytes.fill(7);
+            let fail = calls == fail_at;
+            calls += 1;
+            if fail { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(result, Err(entropy_error()));
+        assert!(c.is_closed());
+        assert!(c.keys.iter().all(Option::is_none));
+        assert_eq!(c.path.secret, [0; 32]);
+    }
+}
+
+#[test]
+fn stream_events_drain_in_priority_order() {
+    use StreamEvent::*;
+    let mut events = StreamEvents::NONE;
+    for ev in [Finished, Readable, Opened, Stop, Writable, Reset] {
+        events.set(ev, true);
+    }
+    events.set(Writable, false);
+    let mut order = [None; 6];
+    for slot in &mut order {
+        *slot = events.take_next();
+    }
+    assert_eq!(
+        order,
+        [
+            Some(Opened),
+            Some(Reset),
+            Some(Stop),
+            Some(Readable),
+            Some(Finished),
+            None
+        ]
+    );
+    assert!(events.is_empty());
+}
+
+fn datagram_frame(data: &[u8]) -> ([u8; 80], usize) {
+    let mut buf = [0u8; 80];
+    let mut w = Writer::new(&mut buf);
+    frame::write_datagram_header(&mut w, data.len()).unwrap();
+    w.bytes(data).unwrap();
+    let n = w.len();
+    (buf, n)
+}
+
+#[test]
+fn unnegotiated_datagram_is_protocol_violation() {
+    let mut c = established();
+    let (f, n) = datagram_frame(b"x");
+    match c.process_frames(Instant(1), Application, &f[..n]) {
+        Err(PacketError::Fatal(e)) => {
+            assert_eq!(e.code, code::PROTOCOL_VIOLATION);
+            assert_eq!(e.frame_type, frame::ty::DATAGRAM_LEN);
+        }
+        _ => panic!("accepted an unnegotiated DATAGRAM frame"),
+    }
+}
+
+#[test]
+fn datagram_frames_are_bounded_by_advertised_size_and_queue() {
+    let mut c = established_full::<48, 64>();
+    // A 64-byte queue holds a 62-byte payload, so we advertise 63-byte frames.
+    assert_eq!(
+        Connection::<'static, 1, 64, 48, 64>::LOCAL_MAX_DATAGRAM_FRAME,
+        63
+    );
+    // Largest frame without a Length field: type plus 62 bytes.
+    let mut raw = [0u8; 64];
+    raw[0] = frame::ty::DATAGRAM as u8;
+    assert!(matches!(
+        c.process_frames(Instant(1), Application, &raw[..63]),
+        Ok(true)
+    ));
+    assert!(c.datagrams.event);
+    // One byte more is a PROTOCOL_VIOLATION, as is a Handshake-level DATAGRAM.
+    match c.process_frames(Instant(1), Application, &raw[..64]) {
+        Err(PacketError::Fatal(e)) => assert_eq!(e.code, code::PROTOCOL_VIOLATION),
+        _ => panic!("accepted an oversized DATAGRAM frame"),
+    }
+    let (f, n) = datagram_frame(b"hs");
+    match c.process_frames(Instant(1), Handshake, &f[..n]) {
+        Err(PacketError::Fatal(e)) => assert_eq!(e.code, code::PROTOCOL_VIOLATION),
+        _ => panic!("accepted DATAGRAM at the Handshake level"),
+    }
+    // The queue is full: the next one is dropped without error, still
+    // ack-eliciting so the packet is acknowledged.
+    let (f, n) = datagram_frame(b"dropped");
+    assert!(matches!(
+        c.process_frames(Instant(1), Application, &f[..n]),
+        Ok(true)
+    ));
+    assert_eq!(c.stats.datagrams_received, 1);
+    assert_eq!(c.stats.datagrams_dropped, 1);
+    assert_eq!(c.poll_event(), Some(Event::DatagramReceived));
+    assert_eq!(c.poll_event(), None);
+    let mut out = [0u8; 62];
+    assert_eq!(c.datagram_recv(&mut out), Ok(62));
+    assert_eq!(c.datagram_recv(&mut out), Err(Error::WouldBlock));
+}
+
+#[test]
+fn max_size_datagram_fits_worst_case_header_and_waits_out_an_ack() {
+    let mut c = established_full::<48, 4096>();
+    c.handshake.complete = true;
+    c.datagrams.peer_max_frame = 65_535;
+    // Longest destination CID and packet number encoding.
+    c.dcid = ConnectionId::new(&[9; crate::types::MAX_CID_LEN]).unwrap();
+    c.spaces[Application.index()].next_pn = 1 << 30;
+    assert_eq!(packet::pn_len(1 << 30, None), packet::MAX_PN_LEN);
+    let max = c.datagram_max_size().unwrap();
+    assert_eq!(
+        frame::datagram_frame_len(max),
+        MAX_DATAGRAM - (1 + crate::types::MAX_CID_LEN + packet::MAX_PN_LEN) - TAG_LEN
+    );
+    c.datagram_send(&[5; 1200][..max]).unwrap();
+    assert_eq!(
+        c.datagram_send(&[5; 1200][..max + 1]),
+        Err(Error::DatagramTooLarge)
+    );
+    // A pending ACK takes the first packet; the datagram follows whole.
+    let s = &mut c.spaces[Application.index()];
+    for pn in (0..40).step_by(2) {
+        s.rx.insert(pn, pn + 1);
+    }
+    s.largest_rx = Some(38);
+    s.ack_unsent = true;
+    s.ack_now = true;
+    let mut out = [0u8; MAX_DATAGRAM];
+    let first = c.poll_transmit(Instant(1), &mut out).unwrap();
+    assert!(first <= MAX_DATAGRAM);
+    assert_eq!(c.stats.datagrams_sent, 0, "did not fit beside the ACK");
+    assert!(!c.spaces[Application.index()].ack_unsent);
+    let second = c.poll_transmit(Instant(1), &mut out).unwrap();
+    assert_eq!(second, MAX_DATAGRAM);
+    assert_eq!(c.stats.datagrams_sent, 1);
+    assert!(c.datagrams.send.is_empty());
+    // Tracked for congestion control, but nothing to retransmit.
+    let rec = c.recovery.sent.iter().find(|p| p.used).unwrap();
+    assert!(rec.ack_eliciting);
+    assert!(rec.ranges.is_empty() && rec.ctrl == 0);
+}
+
+#[test]
+fn datagram_queues_cost_exactly_their_capacity() {
+    assert_eq!(
+        core::mem::size_of::<Connection<'static, 1, 64, 48, 0>>() + 2 * 4096,
+        core::mem::size_of::<Connection<'static, 1, 64, 48, 4096>>()
+    );
+}
+
+#[test]
+fn largest_local_transport_parameters_fit_their_buffer() {
+    // Every value encode_local_tp can produce at its widest encoding: a
+    // 20-byte client DCID echoed back, a Retry, maximal timeouts, credit
+    // and datagram limits. `encode_local_tp` relies on this not overflowing.
+    let mut p = TransportParams::DEFAULT;
+    p.original_dcid = ConnectionId::new(&[1; crate::types::MAX_CID_LEN]);
+    p.retry_scid = ConnectionId::new(&[2; LOCAL_CID_LEN]);
+    p.initial_scid = ConnectionId::new(&[3; LOCAL_CID_LEN]);
+    p.max_idle_timeout = crate::codec::VARINT_MAX / 1000;
+    p.max_udp_payload_size = MAX_UDP_PAYLOAD_SIZE;
+    p.initial_max_data = crate::codec::VARINT_MAX;
+    p.initial_max_stream_data_bidi_local = crate::codec::VARINT_MAX;
+    p.initial_max_stream_data_bidi_remote = crate::codec::VARINT_MAX;
+    p.initial_max_stream_data_uni = crate::codec::VARINT_MAX;
+    p.initial_max_streams_bidi = 32;
+    p.initial_max_streams_uni = 32;
+    p.ack_delay_exponent = ACK_DELAY_EXPONENT;
+    p.max_ack_delay = MAX_ACK_DELAY_US / 1000;
+    p.disable_active_migration = true;
+    p.version_information = Some(VersionInformation::local(Version::V1, false));
+    p.max_datagram_frame_size = u16::MAX as u64 + 1;
+    let mut buf = [0u8; 256];
+    let mut w = Writer::new(&mut buf);
+    p.encode(&mut w).unwrap();
+    assert!(w.len() <= LOCAL_TP_CAPACITY, "{} bytes", w.len());
+}
+
+/// A deterministic test RNG; distinct seeds give distinct connection IDs.
+fn test_rng(seed: u64) -> impl FnMut(&mut [u8]) {
+    let mut x = seed | 1;
+    move |b: &mut [u8]| {
+        for byte in b {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *byte = x as u8;
+        }
+    }
+}
+
+/// Our client starts with a non-preferred share, so our server (strict
+/// preference) answers with a HelloRetryRequest. The second ClientHello must
+/// fit the Initial CRYPTO send buffer beside the first, which the sink
+/// releases, and the handshake must complete over real Initial packets.
+#[test]
+fn client_handshake_completes_after_hello_retry_request() {
+    extern crate std;
+    use std::boxed::Box;
+    let Some(first) = crate::tls::Tls::non_preferred_group_for_test() else {
+        return; // Single-group build.
+    };
+    let identity: &'static _ = Box::leak(Box::new(crate::auth::test_identity(1)));
+    let mut server_cfg = Config::new(&ALPN);
+    crate::auth::test_serve(&mut server_cfg, identity);
+    let mut client_cfg = Config::new(&ALPN);
+    crate::auth::test_trust(&mut client_cfg, identity);
+    let server_cfg: &'static Config<'static> = Box::leak(Box::new(server_cfg));
+    let client_cfg: &'static Config<'static> = Box::leak(Box::new(client_cfg));
+
+    let mut client: Box<Connection<'static>> = Box::default();
+    let mut server: Box<Connection<'static>> = Box::default();
+    client.tls.first_share_for_test = Some(first);
+    let mut now = Instant(1_000);
+    client.connect(client_cfg, now, test_rng(1)).unwrap();
+    let mut buf = [0u8; 1500];
+    let n = client.poll_transmit(now, &mut buf).unwrap();
+    server
+        .accept(server_cfg, now, &mut buf[..n], None, test_rng(2))
+        .unwrap();
+    for _ in 0..2_000 {
+        if client.is_established() && server.is_handshake_confirmed() {
+            break;
+        }
+        while let Some(n) = server.poll_transmit(now, &mut buf) {
+            client.handle_datagram(now, &mut buf[..n]);
+        }
+        while let Some(n) = client.poll_transmit(now, &mut buf) {
+            server.handle_datagram(now, &mut buf[..n]);
+        }
+        now = now.add_us(1_000);
+        for c in [&mut client, &mut server] {
+            if c.poll_timeout().is_some_and(|t| t <= now) {
+                c.handle_timeout(now);
+            }
+        }
+    }
+    assert!(client.is_established(), "{:?}", client.close_reason());
+    assert!(
+        server.is_handshake_confirmed(),
+        "{:?}",
+        server.close_reason()
+    );
+    assert!(client.tls.retried_for_test());
+    assert_eq!(client.peer_spki_sha256(), Some(&identity.spki_sha256()));
+}

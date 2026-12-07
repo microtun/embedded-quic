@@ -12,6 +12,7 @@ pub const VERSION_2: u32 = 0x6b33_43cf;
 
 /// Supported QUIC wire versions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Version {
     #[default]
     V1,

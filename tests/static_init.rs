@@ -17,26 +17,25 @@ fn const_initialized_connection_is_idle() {
 
 #[test]
 fn tuned_connections_and_stores_are_const_initializable() {
-    use embedded_quic::{ArrayStore, Config, Endpoint, bitmap_bytes};
+    use embedded_quic::{ArrayStore, Config, Endpoint};
     const B: usize = 513;
     const P: usize = 24;
-    const M: usize = bitmap_bytes(B);
-    type Compact = Connection<'static, 1, B, P, M>;
-    type Store = ArrayStore<'static, u8, 1, 1, B, P, M>;
-    const IDLE: Compact = Compact::new();
-    const STORE: Store = Store::new();
+    type Compact = Connection<'static, 1, B, P>;
+    type Store = ArrayStore<'static, u8, 1, 1, B, P>;
     static ALPN: [&[u8]; 1] = [b"test"];
     static CONFIG: Config<'static> = Config::new(&ALPN);
-    let c = IDLE;
+    // Inline consts still require compile-time construction and yield owned values.
+    let c: Compact = const { Compact::new() };
     assert!(c.is_closed());
-    let mut ep: Endpoint<'static, u8, Store, 1, B, P, M> = Endpoint::new(&CONFIG, STORE);
+    let store: Store = const { Store::new() };
+    let mut ep: Endpoint<'static, u8, Store, 1, B, P> = Endpoint::new(&CONFIG, store);
     assert!(ep.poll_event().is_none());
     assert!(core::mem::size_of::<Compact>() < core::mem::size_of::<Connection<'static>>());
     #[cfg(feature = "alloc")]
     {
         use embedded_quic::HeapStore;
-        type Heap = HeapStore<'static, u8, 1, B, P, M>;
-        let mut ep: Endpoint<'static, u8, Heap, 1, B, P, M> = Endpoint::new(&CONFIG, Heap::new(1));
+        type Heap = HeapStore<'static, u8, 1, B, P>;
+        let mut ep: Endpoint<'static, u8, Heap, 1, B, P> = Endpoint::new(&CONFIG, Heap::new(1));
         assert!(ep.poll_event().is_none());
     }
 }
@@ -44,5 +43,5 @@ fn tuned_connections_and_stores_are_const_initializable() {
 #[test]
 #[should_panic(expected = "need at least 4 normal sent-packet slots")]
 fn undersized_packet_table_is_rejected() {
-    let _ = Connection::<1, 64, 19, 8>::new();
+    let _ = Connection::<1, 64, 19>::new();
 }

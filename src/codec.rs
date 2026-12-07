@@ -4,7 +4,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Truncated;
 
-/// Output buffer is too small.
+/// Output buffer is too small or the value cannot be represented by the encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BufferFull;
 
@@ -140,6 +140,7 @@ impl<'a> Writer<'a> {
     pub fn remaining(&self) -> usize {
         self.buf.len() - self.pos
     }
+    #[cfg(test)]
     pub fn written(&self) -> &[u8] {
         &self.buf[..self.pos]
     }
@@ -170,38 +171,43 @@ impl<'a> Writer<'a> {
     pub fn u16(&mut self, v: u16) -> Result<(), BufferFull> {
         self.bytes(&v.to_be_bytes())
     }
-    pub fn u24(&mut self, v: u32) -> Result<(), BufferFull> {
-        self.bytes(&v.to_be_bytes()[1..])
-    }
     pub fn u32(&mut self, v: u32) -> Result<(), BufferFull> {
         self.bytes(&v.to_be_bytes())
     }
     pub fn varint(&mut self, v: u64) -> Result<(), BufferFull> {
-        debug_assert!(v <= VARINT_MAX);
-        match varint_len(v) {
-            1 => self.u8(v as u8),
-            2 => self.u16(v as u16 | VARINT_2_PREFIX),
-            // Four-byte (`10`) and eight-byte (`11`) length prefixes.
-            4 => self.u32(v as u32 | 0x8000_0000),
-            _ => self.bytes(&(v | 0xc000_0000_0000_0000).to_be_bytes()),
-        }
+        self.varint_fixed(v, varint_len(v))
     }
     /// Write a varint using exactly `len` bytes (1, 2, 4 or 8).
     pub fn varint_fixed(&mut self, v: u64, len: usize) -> Result<(), BufferFull> {
+        if v > VARINT_MAX || !matches!(len, 1 | 2 | 4 | 8) || varint_len(v) > len {
+            return Err(BufferFull);
+        }
         match len {
             1 => self.u8(v as u8),
             2 => self.u16(v as u16 | VARINT_2_PREFIX),
-            // Four-byte (`10`) and eight-byte (`11`) length prefixes.
             4 => self.u32(v as u32 | 0x8000_0000),
-            _ => self.bytes(&(v | 0xc000_0000_0000_0000).to_be_bytes()),
+            8 => self.bytes(&(v | 0xc000_0000_0000_0000).to_be_bytes()),
+            _ => Err(BufferFull),
         }
     }
-    /// Overwrite a 2-byte big-endian length at `at`.
-    pub fn patch_u16(&mut self, at: usize, v: u16) {
-        self.buf[at..at + 2].copy_from_slice(&v.to_be_bytes());
+    /// Overwrite a 2-byte big-endian length in the written prefix.
+    pub fn patch_u16(&mut self, at: usize, v: u16) -> Result<(), BufferFull> {
+        self.patch(at, &v.to_be_bytes())
     }
-    pub fn patch_u24(&mut self, at: usize, v: u32) {
-        self.buf[at..at + 3].copy_from_slice(&v.to_be_bytes()[1..]);
+    /// Overwrite a 3-byte big-endian length in the written prefix.
+    pub fn patch_u24(&mut self, at: usize, v: u32) -> Result<(), BufferFull> {
+        if v > 0x00ff_ffff {
+            return Err(BufferFull);
+        }
+        self.patch(at, &v.to_be_bytes()[1..])
+    }
+    fn patch(&mut self, at: usize, value: &[u8]) -> Result<(), BufferFull> {
+        let end = at.checked_add(value.len()).ok_or(BufferFull)?;
+        self.buf[..self.pos]
+            .get_mut(at..end)
+            .ok_or(BufferFull)?
+            .copy_from_slice(value);
+        Ok(())
     }
     /// Write a u16-length-prefixed block produced by `f`.
     pub fn vec16<F>(&mut self, f: F) -> Result<(), BufferFull>
@@ -209,30 +215,45 @@ impl<'a> Writer<'a> {
         F: FnOnce(&mut Self) -> Result<(), BufferFull>,
     {
         let at = self.skip(2)?;
-        f(self)?;
-        let n = self.pos - at - 2;
-        self.patch_u16(at, n as u16);
-        Ok(())
+        let result = (|| {
+            f(self)?;
+            let n = self.pos - at - 2;
+            self.patch_u16(at, u16::try_from(n).map_err(|_| BufferFull)?)
+        })();
+        if result.is_err() {
+            self.pos = at;
+        }
+        result
     }
     pub fn vec8<F>(&mut self, f: F) -> Result<(), BufferFull>
     where
         F: FnOnce(&mut Self) -> Result<(), BufferFull>,
     {
         let at = self.skip(1)?;
-        f(self)?;
-        let n = self.pos - at - 1;
-        self.buf[at] = n as u8;
-        Ok(())
+        let result = (|| {
+            f(self)?;
+            let n = self.pos - at - 1;
+            self.patch(at, &[u8::try_from(n).map_err(|_| BufferFull)?])
+        })();
+        if result.is_err() {
+            self.pos = at;
+        }
+        result
     }
     pub fn vec24<F>(&mut self, f: F) -> Result<(), BufferFull>
     where
         F: FnOnce(&mut Self) -> Result<(), BufferFull>,
     {
         let at = self.skip(3)?;
-        f(self)?;
-        let n = self.pos - at - 3;
-        self.patch_u24(at, n as u32);
-        Ok(())
+        let result = (|| {
+            f(self)?;
+            let n = self.pos - at - 3;
+            self.patch_u24(at, u32::try_from(n).map_err(|_| BufferFull)?)
+        })();
+        if result.is_err() {
+            self.pos = at;
+        }
+        result
     }
 }
 
@@ -269,13 +290,94 @@ mod checked_length_tests {
     #[test]
     fn checked_varint_length_does_not_truncate() {
         let mut b = [0; 8];
-        let mut w = Writer::new(&mut b);
-        let n = (1u64 << 32) + 1;
-        w.varint(n).unwrap();
-        let result = Reader::new(w.written()).varint_usize();
-        assert_eq!(result, usize::try_from(n).map_err(|_| Truncated));
-        if usize::BITS == 32 {
-            assert!(result.is_err());
+        for n in [u32::MAX as u64, 1u64 << 32, (1u64 << 32) + 1, VARINT_MAX] {
+            let mut w = Writer::new(&mut b);
+            w.varint(n).unwrap();
+            let result = Reader::new(w.written()).varint_usize();
+            assert_eq!(result, usize::try_from(n).map_err(|_| Truncated));
+            #[cfg(target_pointer_width = "32")]
+            if n > u32::MAX as u64 {
+                assert_eq!(result, Err(Truncated));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod writer_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_varints_without_advancing() {
+        let mut buf = [0; 8];
+        let mut w = Writer::new(&mut buf);
+        for (value, len) in [
+            (64, 1),
+            (16384, 2),
+            (1 << 30, 4),
+            (1 << 62, 8),
+            (0, 0),
+            (0, 3),
+        ] {
+            assert_eq!(w.varint_fixed(value, len), Err(BufferFull));
+            assert!(w.is_empty());
+        }
+        assert_eq!(w.varint(VARINT_MAX + 1), Err(BufferFull));
+        assert!(w.is_empty());
+        w.varint_fixed(37, 8).unwrap();
+        assert_eq!(Reader::new(w.written()).varint(), Ok(37));
+    }
+
+    #[test]
+    fn vector_failure_restores_written_prefix() {
+        let mut buf = [0; 260];
+        let mut w = Writer::new(&mut buf);
+        w.u8(42).unwrap();
+        assert_eq!(w.vec8(|w| w.skip(256).map(|_| ())), Err(BufferFull));
+        assert_eq!(w.written(), &[42]);
+        assert_eq!(w.vec16(|w| w.skip(300).map(|_| ())), Err(BufferFull));
+        assert_eq!(w.written(), &[42]);
+        w.vec8(|w| w.bytes(b"ok")).unwrap();
+        assert_eq!(w.written(), &[42, 2, b'o', b'k']);
+    }
+
+    #[test]
+    fn patches_are_checked_against_written_prefix() {
+        let mut buf = [0; 8];
+        let mut w = Writer::new(&mut buf);
+        w.skip(3).unwrap();
+        assert_eq!(w.patch_u16(usize::MAX, 1), Err(BufferFull));
+        assert_eq!(w.patch_u16(2, 1), Err(BufferFull));
+        assert_eq!(w.patch_u24(0, 1 << 24), Err(BufferFull));
+        w.patch_u24(0, 0xabcdef).unwrap();
+        assert_eq!(w.written(), &[0xab, 0xcd, 0xef]);
+    }
+
+    #[test]
+    fn varint_roundtrips_across_all_width_boundaries() {
+        for v in [
+            0,
+            1,
+            63,
+            64,
+            16383,
+            16384,
+            (1 << 30) - 1,
+            1 << 30,
+            VARINT_MAX,
+        ] {
+            for width in [1, 2, 4, 8] {
+                let mut buf = [0; 8];
+                let mut w = Writer::new(&mut buf);
+                if width >= varint_len(v) {
+                    w.varint_fixed(v, width).unwrap();
+                    let mut r = Reader::new(w.written());
+                    assert_eq!(r.varint(), Ok(v));
+                    assert!(r.is_empty());
+                } else {
+                    assert_eq!(w.varint_fixed(v, width), Err(BufferFull));
+                }
+            }
         }
     }
 }

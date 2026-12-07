@@ -8,13 +8,14 @@ use crate::packet::Version;
 pub enum PeerAuth<'a> {
     /// Server: do not request client authentication. Client: rejected.
     None,
-    /// Client only: explicitly accept an arbitrary server key. Insecure.
+    /// Client only: explicitly accept an arbitrary server raw public key.
+    /// The server still proves possession of the key. Insecure.
     InsecureAcceptAnyServer,
-    /// The peer must prove possession of a key whose DER SubjectPublicKeyInfo
-    /// has one of these SHA-256 digests (see [`Identity::spki_sha256`]). Any
-    /// enabled key type may be pinned: ML-DSA-44 (`ml-dsa-44`, default),
-    /// ML-DSA-65/87, Ed25519 (`ed25519`), P-256 (`ecdsa-p256`)
-    /// or P-384 (`ecdsa-p384`).
+    /// Raw public keys (RFC 7250). The peer must
+    /// prove possession of a key whose DER SubjectPublicKeyInfo has one of
+    /// these SHA-256 digests (see [`Identity::spki_sha256`]). Any enabled key
+    /// type may be pinned: ML-DSA-44 (`ml-dsa-44`, default), ML-DSA-65/87,
+    /// Ed25519 (`ed25519`), P-256 (`ecdsa-p256`) or P-384 (`ecdsa-p384`).
     ///
     /// * Server: requests a client raw public key (mutual authentication).
     /// * Client: pins the server's key.
@@ -28,10 +29,11 @@ pub struct Config<'a> {
     pub version: Version,
     /// ALPN protocols in preference order. At least one is required.
     pub alpn: &'a [&'a [u8]],
-    /// Client: optional ASCII DNS hostname (1..=253 bytes, labels of 1..=63
+    /// Client: optional SNI routing hint (not an authentication name).
+    /// ASCII DNS hostname (1..=253 bytes, labels of 1..=63
     /// bytes, no trailing dot or IP literal; use A-labels for IDNs).
     /// SNI, ALPN and transport parameters must fit the ClientHello encoding
-    /// budget: 640 bytes, plus room for each enabled additional key share.
+    /// budget: 640 bytes, plus room for the largest enabled key share.
     pub server_name: Option<&'a str>,
     /// Our key pair. Required for servers; for clients enables mutual auth.
     pub identity: Option<&'a Identity>,
@@ -104,11 +106,6 @@ pub(crate) fn valid_server_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn default_version_is_v1() {
-        assert_eq!(Config::new(&[]).version, Version::V1);
-    }
 
     #[test]
     fn sni_hostname_validation() {

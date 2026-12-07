@@ -1,0 +1,258 @@
+//! CRYPTO streams, TLS integration and transport parameters.
+
+use super::*;
+use defmt_or_log::debug;
+
+/// Handshake progress, Retry and address validation.
+pub(super) struct HandshakeState {
+    /// Client: the peer's first Source Connection ID. Server: the client's.
+    pub(super) peer_initial_scid: ConnectionId,
+    pub(super) retry_scid: Option<ConnectionId>,
+    /// Server: the client's DCID before any Retry, echoed in the
+    /// original_destination_connection_id transport parameter.
+    pub(super) tp_odcid: ConnectionId,
+    /// Client: Retry token echoed in later Initials.
+    pub(super) token: BoundedVec<u8, MAX_TOKEN, u16>,
+    pub(super) got_server_packet: bool,
+    /// Initial AEAD succeeded; independent of frame/TLS processing.
+    pub(super) initial_integrity_verified: bool,
+    pub(super) sent_handshake_packet: bool,
+    pub(super) peer_validated_us: bool,
+    pub(super) address_validated: bool,
+    /// Absolute deadline for the handshake to complete.
+    pub(super) deadline: Option<Instant>,
+    /// TLS and transport parameters are validated; the peer is authenticated.
+    pub(super) complete: bool,
+    pub(super) confirmed: bool,
+    /// Server: delivery of HANDSHAKE_DONE.
+    pub(super) done_frame: Pending,
+    pub(super) connected_event: bool,
+    pub(super) confirmed_event: bool,
+}
+
+impl HandshakeState {
+    pub(super) const NEW: Self = Self {
+        peer_initial_scid: ConnectionId::EMPTY,
+        retry_scid: None,
+        tp_odcid: ConnectionId::EMPTY,
+        token: BoundedVec::new(),
+        got_server_packet: false,
+        initial_integrity_verified: false,
+        sent_handshake_packet: false,
+        peer_validated_us: false,
+        address_validated: false,
+        deadline: None,
+        complete: false,
+        confirmed: false,
+        done_frame: Pending::None,
+        connected_event: false,
+        confirmed_event: false,
+    };
+}
+
+impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
+    Connection<'a, S, B, P, D>
+{
+    pub(super) fn on_crypto(
+        &mut self,
+        now: Instant,
+        sp: PacketSpace,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<Reassembly, TransportError> {
+        if data.is_empty() {
+            return Ok(Reassembly::Stored);
+        }
+        let end = offset + data.len() as u64;
+        if end <= self.crypto_rx_off[sp.index()] {
+            return Ok(Reassembly::Stored); // duplicate
+        }
+        let expected = space_of(self.tls.expected_level());
+        if sp < expected {
+            return Err(TransportError::proto("crypto data at stale level"));
+        }
+        if sp > expected {
+            if sp == Application && !self.is_client {
+                return Err(TransportError::proto("CRYPTO before client Finished"));
+            }
+            return Ok(Reassembly::Stored); // higher receive keys are not normally available
+        }
+        match self.crypto_rx.insert(offset, data) {
+            Ok(()) => {}
+            Err(RecvError::Fragmented) => return Ok(Reassembly::Fragmented),
+            Err(_) => {
+                return Err(TransportError::new(
+                    code::CRYPTO_BUFFER_EXCEEDED,
+                    "crypto reassembly buffer full",
+                ));
+            }
+        }
+        let cfg = self.cfg();
+        loop {
+            let c = self.crypto_rx.contiguous();
+            if c.len() < 4 {
+                break;
+            }
+            let mlen = 4 + (((c[1] as usize) << 16) | ((c[2] as usize) << 8) | c[3] as usize);
+            if mlen > CRYPTO_RECV {
+                return Err(TransportError::new(
+                    code::CRYPTO_BUFFER_EXCEEDED,
+                    "handshake message too large",
+                ));
+            }
+            if c.len() < mlen {
+                break;
+            }
+            {
+                let mut sink = Sink {
+                    bufs: &mut self.crypto_send,
+                };
+                self.tls.read_message(
+                    cfg,
+                    level_of(sp),
+                    &self.crypto_rx.contiguous()[..mlen],
+                    self.local_tp.as_slice(),
+                    &mut sink,
+                )?;
+            }
+            self.crypto_rx.consume(mlen);
+            self.crypto_rx_off[sp.index()] += mlen as u64;
+            self.after_tls(now)?;
+            if space_of(self.tls.expected_level()) != sp {
+                if self.crypto_rx.has_unconsumed() {
+                    return Err(TransportError::proto("extra handshake data"));
+                }
+                self.crypto_rx.reset(0);
+                break;
+            }
+        }
+        Ok(Reassembly::Stored)
+    }
+
+    pub(super) fn after_tls(&mut self, now: Instant) -> Result<(), TransportError> {
+        if let Some((mut rx, mut tx)) = self.tls.take_handshake_secrets() {
+            self.keys[Handshake.index()] = Some(LevelKeys {
+                rx: DirectionalKeys::from_traffic_secret(self.version, &rx),
+                tx: DirectionalKeys::from_traffic_secret(self.version, &tx),
+            });
+            rx.zeroize();
+            tx.zeroize();
+        }
+        if let Some((mut rx, mut tx)) = self.tls.take_1rtt_secrets() {
+            self.app = Some(AppKeys::new(self.version, rx, tx));
+            rx.zeroize();
+            tx.zeroize();
+        }
+        // Validate the chosen version as soon as the peer's parameters arrive,
+        // before reporting the handshake complete. No compatible switch is offered.
+        if let Some(p) = self.tls.peer_params() {
+            self.validate_peer_version(p.version_information)?;
+        }
+        if self.tls.is_complete() && self.state == State::Handshake {
+            self.apply_peer_params()?;
+            debug!(
+                "embedded-quic: handshake complete, ALPN {:?}",
+                self.tls.alpn()
+            );
+            self.state = State::Established;
+            self.handshake.complete = true;
+            self.handshake.deadline = None;
+            self.recovery.pacing_at = None;
+            self.recovery.pacing_credit = PACING_BURST;
+            self.handshake.connected_event = true;
+            if !self.is_client {
+                self.handshake.done_frame = Pending::Pending;
+                self.confirm_handshake();
+            }
+            let _ = now;
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_peer_version(
+        &self,
+        info: Option<VersionInformation>,
+    ) -> Result<(), TransportError> {
+        match info {
+            Some(v) if v.chosen == self.version.wire() => Ok(()),
+            // Legacy v1 endpoints need not implement RFC 9368.
+            None if self.version == Version::V1 => Ok(()),
+            _ => Err(TransportError::new(
+                code::VERSION_NEGOTIATION_ERROR,
+                "missing or mismatched version_information",
+            )),
+        }
+    }
+
+    pub(super) fn apply_peer_params(&mut self) -> Result<(), TransportError> {
+        let p = self
+            .tls
+            .peer_params()
+            .ok_or(TransportError::internal("no peer params"))?;
+        let err = |r| TransportError::new(code::TRANSPORT_PARAMETER_ERROR, r);
+        if p.initial_scid != Some(self.handshake.peer_initial_scid) {
+            return Err(err("initial_source_connection_id mismatch"));
+        }
+        if self.is_client {
+            if p.original_dcid != Some(self.odcid) {
+                return Err(err("original_destination_connection_id mismatch"));
+            }
+            if p.retry_scid != self.handshake.retry_scid {
+                return Err(err("retry_source_connection_id mismatch"));
+            }
+            self.peer_cids.reset_token = p.stateless_reset_token;
+        }
+        self.path.peer_disable_migration = p.disable_active_migration;
+        self.flow.peer_max = p.initial_max_data;
+        self.stream_limits.peer_max = [p.initial_max_streams_bidi, p.initial_max_streams_uni];
+        self.recovery.peer_max_ack_delay_us = p.max_ack_delay * 1000;
+        self.recovery.peer_ack_delay_exponent = p.ack_delay_exponent;
+        self.datagrams.peer_max_frame = p.max_datagram_frame_size;
+        if p.max_idle_timeout > 0 {
+            let peer = p.max_idle_timeout.saturating_mul(1000);
+            self.timers.idle_timeout_us = if self.timers.idle_timeout_us == 0 {
+                peer
+            } else {
+                self.timers.idle_timeout_us.min(peer)
+            };
+        }
+        Ok(())
+    }
+
+    pub(super) fn confirm_handshake(&mut self) {
+        if self.handshake.confirmed {
+            return;
+        }
+        self.handshake.confirmed = true;
+        self.handshake.peer_validated_us = true;
+        self.handshake.confirmed_event = true;
+        self.issue_local_cid();
+        self.discard_space(Initial);
+        self.discard_space(Handshake);
+    }
+
+    pub(super) fn discard_space(&mut self, sp: PacketSpace) {
+        if self.keys[sp.index()].is_none() {
+            return;
+        }
+        self.keys[sp.index()] = None;
+        for p in self
+            .recovery
+            .sent
+            .iter_mut()
+            .filter(|p| p.used && p.space == sp)
+        {
+            self.recovery.cc.remove(p.size as u64);
+            *p = SentPacket::EMPTY;
+        }
+        let s = &mut self.spaces[sp.index()];
+        s.loss_time = None;
+        s.ack_now = false;
+        s.ack_unsent = false;
+        s.ack_deadline = None;
+        s.probes = 0;
+        self.recovery.pto_count = 0;
+    }
+
+    // --- ACK processing (RFC 9002) ---
+}

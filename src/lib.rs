@@ -1,53 +1,46 @@
 #![no_std]
+#![forbid(unsafe_code)]
 #![doc = include_str!("../README.md")]
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
 #[cfg(not(key_exchange))]
-compile_error!(
-    "embedded-quic needs a key exchange feature: secp256r1, secp384r1, x25519, x25519mlkem768, secp256r1mlkem768, secp384r1mlkem1024, ml-kem-768 or ml-kem-1024"
-);
+compile_error!("embedded-quic needs at least one key exchange algorithm enabled");
 #[cfg(not(signature))]
-compile_error!(
-    "embedded-quic needs an authentication feature: ecdsa-p256, ecdsa-p384, ed25519 or ml-dsa-44/65/87"
-);
+compile_error!("embedded-quic needs at least one authentication algorithm enabled");
 #[cfg(not(cipher_suite))]
-compile_error!(
-    "embedded-quic needs a cipher suite feature: aes-128-gcm, aes-256-gcm or chacha20-poly1305"
-);
+compile_error!("embedded-quic needs at least one cipher suite enabled");
 
-// Cargo features are additive, so heapless must remain a dependency for
-// allocator-free builds even when alloc replaces its collections.
-#[cfg(feature = "alloc")]
-use heapless as _;
+#[cfg(all(feature = "defmt", feature = "log"))]
+compile_error!("embedded-quic logging features `defmt` and `log` are mutually exclusive");
 
 mod auth;
-pub mod codec;
+mod codec;
+mod collections;
 mod config;
 mod connection;
-pub mod crypto;
+mod crypto;
+mod datagram;
 pub mod endpoint;
-pub mod frame;
-pub mod packet;
-pub mod ranges;
+mod entropy;
+mod frame;
+mod packet;
+mod ranges;
 mod recovery;
 mod stream;
-pub mod tls;
-pub mod transport_params;
+mod tls;
+mod transport_params;
 mod types;
 
 pub use config::{Config, Identity, PeerAuth};
-pub use connection::{CloseReason, Connection, Event, Stats};
+pub use connection::{CloseReason, Connection, DropCounts, DropReason, Event, Stats};
 #[cfg(feature = "alloc")]
 pub use endpoint::HeapStore;
-pub use endpoint::{AdmissionLimits, ArrayStore, ConnHandle, Endpoint, Handled, RetryTokens};
+pub use endpoint::{
+    AdmissionLimits, ArrayStore, ConnHandle, Endpoint, EndpointDrops, Handled, RetryTokens,
+};
+pub use entropy::FillResult;
 pub use packet::Version;
 pub use stream::StreamId;
 pub use types::*;
-
-/// Bytes of packed state needed for a stream buffer of `capacity` bytes.
-/// Use as a concrete const expression in the final connection/store parameter.
-pub const fn bitmap_bytes(capacity: usize) -> usize {
-    capacity.div_ceil(8)
-}

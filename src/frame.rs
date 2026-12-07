@@ -45,6 +45,11 @@ pub mod ty {
     pub const CONNECTION_CLOSE: u64 = 0x1c;
     pub const CONNECTION_CLOSE_APP: u64 = 0x1d;
     pub const HANDSHAKE_DONE: u64 = 0x1e;
+    /// DATAGRAM without a Length field: the payload runs to the end of the
+    /// packet (RFC 9221 §4).
+    pub const DATAGRAM: u64 = 0x30;
+    /// DATAGRAM with a Length field (RFC 9221 §4).
+    pub const DATAGRAM_LEN: u64 = 0x31;
 }
 
 /// Raw ACK range data; iterate with [`AckFrame::ranges`].
@@ -129,10 +134,7 @@ pub enum Frame<'a> {
     StreamDataBlocked {
         id: u64,
     },
-    StreamsBlocked {
-        bidi: bool,
-        max: u64,
-    },
+    StreamsBlocked,
     NewConnectionId {
         seq: u64,
         retire_prior_to: u64,
@@ -147,10 +149,15 @@ pub enum Frame<'a> {
     ConnectionClose {
         app: bool,
         code: u64,
-        frame_type: u64,
-        reason: &'a [u8],
     },
     HandshakeDone,
+    /// RFC 9221 DATAGRAM. `frame_len` is the encoded size of the whole frame
+    /// (type, optional length and payload), which the receiver compares with
+    /// its advertised `max_datagram_frame_size`.
+    Datagram {
+        data: &'a [u8],
+        frame_len: usize,
+    },
 }
 
 impl Frame<'_> {
@@ -180,11 +187,15 @@ fn trunc(_: Truncated) -> TransportError {
 
 /// Parse a single frame. Returns the frame and its type code.
 pub fn parse<'a>(r: &mut Reader<'a>) -> Result<(Frame<'a>, u64), TransportError> {
+    let start = r.position();
     let t = r.varint().map_err(trunc)?;
-    let f = parse_body(t, r).map_err(|mut e| {
+    let mut f = parse_body(t, r).map_err(|mut e| {
         e.frame_type = t;
         e
     })?;
+    if let Frame::Datagram { frame_len, .. } = &mut f {
+        *frame_len = r.position() - start;
+    }
     Ok((f, t))
 }
 
@@ -325,10 +336,7 @@ fn parse_body<'a>(t: u64, r: &mut Reader<'a>) -> Result<Frame<'a>, TransportErro
             if max > MAX_STREAMS_LIMIT {
                 return Err(TransportError::frame("streams_blocked too large"));
             }
-            Frame::StreamsBlocked {
-                bidi: t == STREAMS_BLOCKED_BIDI,
-                max,
-            }
+            Frame::StreamsBlocked
         }
         NEW_CONNECTION_ID => {
             let seq = r.varint().map_err(trunc)?;
@@ -361,19 +369,27 @@ fn parse_body<'a>(t: u64, r: &mut Reader<'a>) -> Result<Frame<'a>, TransportErro
         CONNECTION_CLOSE | CONNECTION_CLOSE_APP => {
             let app = t == CONNECTION_CLOSE_APP;
             let code = r.varint().map_err(trunc)?;
-            let frame_type = if app { 0 } else { r.varint().map_err(trunc)? };
-            let len = r.varint().map_err(trunc)?;
-            let reason = r
-                .bytes(usize::try_from(len).map_err(|_| trunc(crate::codec::Truncated))?)
-                .map_err(trunc)?;
-            Frame::ConnectionClose {
-                app,
-                code,
-                frame_type,
-                reason,
+            // The offending frame type and reason phrase are not surfaced.
+            if !app {
+                r.varint().map_err(trunc)?;
             }
+            let len = r.varint().map_err(trunc)?;
+            r.bytes(usize::try_from(len).map_err(|_| trunc(crate::codec::Truncated))?)
+                .map_err(trunc)?;
+            Frame::ConnectionClose { app, code }
         }
         HANDSHAKE_DONE => Frame::HandshakeDone,
+        DATAGRAM | DATAGRAM_LEN => {
+            let data = if t == DATAGRAM_LEN {
+                let len = r.varint().map_err(trunc)?;
+                r.bytes(usize::try_from(len).map_err(|_| trunc(crate::codec::Truncated))?)
+                    .map_err(trunc)?
+            } else {
+                r.rest()
+            };
+            // `parse` fills in the encoded frame length.
+            Frame::Datagram { data, frame_len: 0 }
+        }
         _ => return Err(TransportError::frame("unknown frame type")),
     };
     Ok(f)
@@ -467,6 +483,27 @@ pub fn write_stream_header(
     w.varint(len as u64)
 }
 
+/// Encoded size of a DATAGRAM frame with a Length field carrying `len` bytes.
+pub fn datagram_frame_len(len: usize) -> usize {
+    1 + varint_len(len as u64) + len
+}
+
+/// Largest payload whose length-prefixed DATAGRAM frame fits in `frame_len`
+/// bytes, or 0 if not even an empty frame fits.
+pub fn datagram_payload_limit(frame_len: usize) -> usize {
+    let mut len = frame_len.saturating_sub(1 + varint_len(frame_len as u64));
+    while datagram_frame_len(len + 1) <= frame_len {
+        len += 1;
+    }
+    len
+}
+
+/// Write a DATAGRAM frame header with a Length field; the payload follows.
+pub fn write_datagram_header(w: &mut Writer, len: usize) -> Result<(), BufferFull> {
+    w.varint(ty::DATAGRAM_LEN)?;
+    w.varint(len as u64)
+}
+
 pub fn write_close(
     w: &mut Writer,
     app: bool,
@@ -529,6 +566,67 @@ mod tests {
                 fin: true,
             } => {}
             _ => panic!("{f:?}"),
+        }
+    }
+
+    #[test]
+    fn datagram_frames() {
+        // With a Length field, followed by another frame.
+        let mut buf = [0u8; 64];
+        let mut w = Writer::new(&mut buf);
+        write_datagram_header(&mut w, 3).unwrap();
+        w.bytes(b"abc").unwrap();
+        w.varint(ty::PING).unwrap();
+        let n = w.len();
+        let mut r = Reader::new(&buf[..n]);
+        let (f, t) = parse(&mut r).unwrap();
+        assert_eq!(t, ty::DATAGRAM_LEN);
+        match f {
+            Frame::Datagram {
+                data: b"abc",
+                frame_len: 5,
+            } => {}
+            _ => panic!("{f:?}"),
+        }
+        assert!(f.ack_eliciting());
+        assert!(!f.allowed_in_handshake());
+        assert!(matches!(parse(&mut r).unwrap().0, Frame::Ping));
+
+        // Without a Length field the payload runs to the end of the packet.
+        let raw = [0x30, 1, 2, 3, 4];
+        let mut r = Reader::new(&raw);
+        match parse(&mut r).unwrap().0 {
+            Frame::Datagram {
+                data: [1, 2, 3, 4],
+                frame_len: 5,
+            } => {}
+            f => panic!("{f:?}"),
+        }
+        assert!(r.is_empty());
+
+        // An empty payload is valid; a length past the packet is not.
+        assert!(matches!(
+            parse(&mut Reader::new(&[0x30])).unwrap().0,
+            Frame::Datagram {
+                data: [],
+                frame_len: 1
+            }
+        ));
+        let e = parse(&mut Reader::new(&[0x31, 4, 1, 2])).unwrap_err();
+        assert_eq!(e.code, code::FRAME_ENCODING_ERROR);
+        assert_eq!(e.frame_type, ty::DATAGRAM_LEN);
+    }
+
+    #[test]
+    fn datagram_payload_limit_is_tight() {
+        for frame_len in 0..20_000 {
+            let len = datagram_payload_limit(frame_len);
+            if frame_len < 2 {
+                assert_eq!(len, 0);
+                continue;
+            }
+            assert!(datagram_frame_len(len) <= frame_len, "{frame_len}");
+            assert!(datagram_frame_len(len + 1) > frame_len, "{frame_len}");
         }
     }
 }
