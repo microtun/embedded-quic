@@ -2,6 +2,7 @@
 
 pub use crate::auth::Identity;
 use crate::packet::Version;
+pub use crate::recovery::CongestionControl;
 
 /// How the peer is authenticated.
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +62,11 @@ pub struct Config<'a> {
     /// Server: permit intentional client migration. NAT rebinding still works
     /// when false, as required by QUIC. Clients cannot migrate servers.
     pub allow_active_migration: bool,
+    /// Congestion controller: NewReno (the default) or CUBIC.
+    /// The window grows only while it limits sending, so CUBIC's faster
+    /// regrowth needs stream buffers and sent-packet slots sized to the
+    /// bandwidth-delay product (see the README's Sizing section).
+    pub congestion_control: CongestionControl,
 }
 
 impl<'a> Config<'a> {
@@ -82,6 +88,7 @@ impl<'a> Config<'a> {
             // Local receive budget, corresponding to a 1500-byte MTU with IPv4/UDP headers.
             max_udp_payload_size: 1472,
             allow_active_migration: true,
+            congestion_control: CongestionControl::NewReno,
         }
     }
 }

@@ -60,9 +60,12 @@ pub fn write_version_negotiation(datagram: &[u8], out: &mut [u8]) -> Option<usiz
     if out.len() < n {
         return None;
     }
-    // VN sets the header-form bit; other bits are unused. Preserve the existing
-    // deterministic variation of those unused bits (RFC 9000 §17.2.1).
-    out[0] = packet::LONG_HEADER_BIT | (datagram[0] & !packet::LONG_HEADER_BIT) ^ 0x2a;
+    // RFC 9000 §17.2.1: the seven Unused bits are "set to an arbitrary value by
+    // the server", and "Where QUIC might be multiplexed with other protocols
+    // (see [RFC7983]), servers SHOULD set the most significant bit of this field
+    // (0x40) to 1 so that Version Negotiation packets appear to have the Fixed
+    // Bit field." Always set 0x40; the remaining six bits vary with the input.
+    out[0] = packet::LONG_HEADER_BIT | packet::FIXED_BIT | ((datagram[0] ^ 0x2a) & 0x3f);
     out[1..5].fill(0);
     out[5] = sl as u8;
     out[6..6 + sl].copy_from_slice(scid);

@@ -282,6 +282,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             *p = SentPacket::EMPTY;
         }
         self.spaces[Initial.index()].loss_time = None;
+        self.recovery.lost_run_start = None;
         self.recovery.pacing_at = None;
         self.recovery.pacing_credit = PACING_BURST;
         self.recovery.pto_count = 0;

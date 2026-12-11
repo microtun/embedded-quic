@@ -172,24 +172,32 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
     }
 
     /// Classify the sender after a poll (RFC 9002 §7.8). The window counts as
-    /// used when it is full, or when data is waiting and only pacing or the
-    /// packet just sent holds it back. Otherwise the sender is underusing the
+    /// used when it is full, or when data is waiting that only pacing or the
+    /// packet just sent holds back. Otherwise the sender is underusing the
     /// window: it has nothing to send, flow control blocks it, or a local
-    /// limit such as sent-packet tracking capacity does.
+    /// limit does: sent-packet tracking capacity (including when the packet
+    /// just sent took the last slot) or the anti-amplification limit.
     pub(super) fn update_app_limited(&mut self, now: Instant, sent_tracked: bool) {
         if self.recovery.cc.available() < MAX_DATAGRAM as u64 {
-            self.recovery.cc.app_limited = false;
+            self.recovery.cc.set_app_limited(false, now);
             return;
         }
-        let mut pending = false;
+        let mut sendable = false;
         let mut paced = false;
-        for sp in PacketSpace::ALL {
-            if self.tx_ready(sp) && self.ack_eliciting_pending(sp) {
-                pending = true;
-                paced |= !self.pacing_allows(now, sp);
+        if !self.amplification_blocked() {
+            for sp in PacketSpace::ALL {
+                if self.tx_ready(sp)
+                    && self.ack_eliciting_pending(sp)
+                    && self.can_send_ack_eliciting(sp)
+                {
+                    sendable = true;
+                    paced |= !self.pacing_allows(now, sp);
+                }
             }
         }
-        self.recovery.cc.app_limited = !(pending && (paced || sent_tracked));
+        self.recovery
+            .cc
+            .set_app_limited(!(sendable && (paced || sent_tracked)), now);
     }
 
     pub(super) fn build_datagram(

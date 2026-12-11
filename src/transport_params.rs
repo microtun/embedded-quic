@@ -12,6 +12,10 @@ pub(crate) const MIN_ACTIVE_CID_LIMIT: u64 = 2;
 const MAX_ACK_DELAY_EXPONENT: u64 = 20;
 // The upper bound is exclusive; max_ack_delay is expressed in milliseconds.
 const MAX_ACK_DELAY_BOUND_MS: u64 = 1 << 14;
+// Parameters with one-byte identifiers (0x00..=0x3f) are tracked in a bitmask.
+// At most this many parameters with larger identifiers are accepted, so
+// duplicate detection stays bounded in time and stack (cf. tls::MAX_EXTENSIONS).
+const MAX_WIDE_PARAMS: usize = 32;
 
 // Transport parameter identifiers (RFC 9000 §18.2).
 mod id {
@@ -198,29 +202,28 @@ impl TransportParams {
         let err = |r| TransportError::new(code::TRANSPORT_PARAMETER_ERROR, r);
         let mut p = Self::DEFAULT;
         let mut r = Reader::new(buf);
-        let mut seen: u32 = 0;
+        // Every parameter, known or not, must be unique (RFC 9000 §7.4).
+        let mut seen: u64 = 0;
+        let mut wide = [0u64; MAX_WIDE_PARAMS];
+        let mut wide_count = 0;
         while !r.is_empty() {
-            let start = r.position();
             let pid = r.varint().map_err(|_| err("truncated id"))?;
             let len = r.varint_usize().map_err(|_| err("invalid len"))?;
             let val = r.bytes(len).map_err(|_| err("truncated value"))?;
-            if pid <= id::VERSION_INFORMATION {
+            if pid < 64 {
                 if seen & (1 << pid) != 0 {
                     return Err(err("duplicate parameter"));
                 }
                 seen |= 1 << pid;
             } else {
-                // Unknown parameters also must be unique. Scan the validated
-                // prefix rather than allocate unbounded per-parameter state.
-                let mut prior = Reader::new(&buf[..start]);
-                while !prior.is_empty() {
-                    let previous = prior.varint().map_err(|_| err("truncated id"))?;
-                    let length = prior.varint_usize().map_err(|_| err("invalid len"))?;
-                    if previous == pid {
-                        return Err(err("duplicate parameter"));
-                    }
-                    prior.bytes(length).map_err(|_| err("truncated value"))?;
+                if wide[..wide_count].contains(&pid) {
+                    return Err(err("duplicate parameter"));
                 }
+                if wide_count == MAX_WIDE_PARAMS {
+                    return Err(err("too many transport parameters"));
+                }
+                wide[wide_count] = pid;
+                wide_count += 1;
             }
             let int = || -> Result<u64, TransportError> {
                 let mut vr = Reader::new(val);
@@ -384,6 +387,91 @@ mod tests {
                 .reason,
             "duplicate parameter"
         );
+    }
+
+    /// `initial_scid` followed by `count` empty parameters with distinct
+    /// two-byte identifiers starting at `first`.
+    fn wide_params(buf: &mut [u8], first: u64, count: u64) -> usize {
+        let mut w = Writer::new(buf);
+        w.varint(id::INITIAL_SCID).unwrap();
+        w.varint(0).unwrap();
+        for pid in first..first + count {
+            w.varint_fixed(pid, 2).unwrap();
+            w.varint(0).unwrap();
+        }
+        w.len()
+    }
+
+    #[test]
+    fn wide_parameter_count_is_bounded() {
+        let mut buf = [0; 3 * 4096];
+        let n = wide_params(&mut buf, 0x40, MAX_WIDE_PARAMS as u64);
+        assert!(TransportParams::decode(&buf[..n], false).is_ok());
+        let n = wide_params(&mut buf, 0x40, MAX_WIDE_PARAMS as u64 + 1);
+        assert_eq!(
+            TransportParams::decode(&buf[..n], false)
+                .unwrap_err()
+                .reason,
+            "too many transport parameters"
+        );
+        // A ClientHello-sized block of distinct parameters is rejected after
+        // at most MAX_WIDE_PARAMS + 1 entries rather than scanned quadratically.
+        let n = wide_params(&mut buf, 0x40, 4000);
+        assert_eq!(
+            TransportParams::decode(&buf[..n], false)
+                .unwrap_err()
+                .reason,
+            "too many transport parameters"
+        );
+    }
+
+    #[test]
+    fn one_byte_identifiers_do_not_count_toward_wide_limit() {
+        // Every unknown one-byte identifier (0x12..=0x3f, except the known
+        // max_datagram_frame_size) plus a full set of wide identifiers.
+        let mut buf = [0; 512];
+        let mut w = Writer::new(&mut buf);
+        w.varint(id::INITIAL_SCID).unwrap();
+        w.varint(0).unwrap();
+        for pid in (0x12..0x40).filter(|&p| p != id::MAX_DATAGRAM_FRAME_SIZE) {
+            w.varint(pid).unwrap();
+            w.varint(0).unwrap();
+        }
+        for pid in 0x1000..0x1000 + MAX_WIDE_PARAMS as u64 {
+            w.varint(pid).unwrap();
+            w.varint(0).unwrap();
+        }
+        assert!(TransportParams::decode(w.written(), false).is_ok());
+    }
+
+    #[test]
+    fn duplicates_detected_across_encodings_and_ranges() {
+        for (first, second) in [
+            // Same one-byte identifier, the second non-minimally encoded.
+            (&[0x12, 0x00][..], &[0x40, 0x12, 0x00][..]),
+            // Same wide identifier in two- and four-byte encodings.
+            (&[0x7a, 0xbd, 0x00], &[0x80, 0x00, 0x3a, 0xbd, 0x00]),
+            // GREASE-style eight-byte identifier.
+            (
+                &[0xc0, 0, 0, 0, 0, 0, 0x01, 0x1b, 0x00],
+                &[0xc0, 0, 0, 0, 0, 0, 0x01, 0x1b, 0x00],
+            ),
+        ] {
+            let mut buf = [0u8; 32];
+            buf[..2].copy_from_slice(&[0x0f, 0x00]);
+            let mut n = 2;
+            buf[n..n + first.len()].copy_from_slice(first);
+            n += first.len();
+            assert!(TransportParams::decode(&buf[..n], false).is_ok());
+            buf[n..n + second.len()].copy_from_slice(second);
+            n += second.len();
+            assert_eq!(
+                TransportParams::decode(&buf[..n], false)
+                    .unwrap_err()
+                    .reason,
+                "duplicate parameter"
+            );
+        }
     }
 
     #[test]

@@ -259,6 +259,9 @@ pub fn decode_pn(largest: Option<u64>, truncated: u32, pn_len: usize) -> u64 {
     let hwin = win / 2;
     let mask = win - 1;
     let candidate = (expected & !mask) | truncated as u64;
+    // The RFC's `candidate_pn <= expected_pn - pn_hwin`, rearranged to avoid
+    // underflow. The window is (expected - hwin, expected + hwin], so a
+    // candidate exactly at expected - hwin lies outside it and moves up.
     if candidate + hwin <= expected && candidate < (crate::codec::VARINT_MAX + 1) - win {
         candidate + win
     } else if candidate > expected + hwin && candidate >= win {
@@ -328,6 +331,20 @@ mod tests {
         assert_eq!(decode_pn(Some(0xa82f30ea), 0x9b32, 2), 0xa82f9b32);
         assert_eq!(decode_pn(None, 0, 1), 0);
         assert_eq!(decode_pn(Some(255), 1, 1), 257);
+    }
+
+    #[test]
+    fn pn_decode_half_window_boundary() {
+        // expected = 0x80, hwin = 0x80: candidate 0 equals expected - hwin,
+        // which is outside (expected - hwin, expected + hwin] per RFC 9000 A.3.
+        assert_eq!(decode_pn(Some(0x7f), 0x00, 1), 0x100);
+        assert_eq!(decode_pn(Some(0x7f), 0x01, 1), 0x01);
+        // Upper edge: expected + hwin is inside, one more is not.
+        assert_eq!(decode_pn(Some(0x17f), 0x00, 1), 0x200);
+        assert_eq!(decode_pn(Some(0x17f), 0x80, 1), 0x180);
+        assert_eq!(decode_pn(Some(0x17f), 0x81, 1), 0x181);
+        assert_eq!(decode_pn(Some(0x100), 0x81, 1), 0x181);
+        assert_eq!(decode_pn(Some(0x100), 0x82, 1), 0x082);
     }
 
     #[test]

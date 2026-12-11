@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Flag above any packet size in the per-ACK growth list.
+const ACK_GROWS: u32 = 1 << 16;
+
 impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
     Connection<'a, S, B, P, D>
 {
@@ -19,6 +22,12 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         let mut largest_newly: Option<Instant> = None;
         let mut any_new = false;
         let mut any_new_eliciting = false;
+        // RFC 9002 Appendix A.7: the window grows only after this ACK's RTT
+        // sample and loss detection. Until then keep just each packet's size
+        // and whether it was sent after the current recovery start.
+        let recovery_start = self.recovery.cc.recovery_start;
+        let mut acked = [0u32; P];
+        let mut n = 0;
         for (lo, hi) in a.ranges() {
             for i in 0..P {
                 let p = &self.recovery.sent[i];
@@ -28,7 +37,10 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                     }
                     any_new = true;
                     any_new_eliciting |= p.ack_eliciting;
-                    self.on_packet_acked(i);
+                    let (size, time) = self.release_acked(i);
+                    let grows = !self.recovery.cc.in_recovery(time);
+                    acked[n] = size as u32 | if grows { ACK_GROWS } else { 0 };
+                    n += 1;
                 }
             }
         }
@@ -60,6 +72,21 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             ak.tx_phase_acked = true;
         }
         self.detect_lost(now, sp);
+        // Loss detection may have started a recovery period (now, which no
+        // acknowledged packet was sent after) or ended one through persistent
+        // congestion (so every packet counts).
+        let final_start = self.recovery.cc.recovery_start;
+        let rtt = self.recovery.rtt.smoothed;
+        for &e in &acked[..n] {
+            let grows = if final_start == recovery_start {
+                e & ACK_GROWS != 0
+            } else {
+                final_start.is_none()
+            };
+            if grows {
+                self.recovery.cc.grow((e & !ACK_GROWS) as u64, now, rtt);
+            }
+        }
         if any_new {
             if any_new_eliciting && !(self.is_client && sp == Initial) {
                 self.recovery.pto_count = 0;
@@ -81,10 +108,24 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         self.recovery.record_ack_time(time);
     }
 
-    pub(super) fn on_packet_acked(&mut self, i: usize) {
+    /// Acknowledge one tracked packet and grow the window at once. Real ACKs
+    /// go through `on_ack`, which defers growth until after loss detection.
+    #[cfg(test)]
+    pub(super) fn on_packet_acked(&mut self, now: Instant, i: usize) {
+        let (size, time) = self.release_acked(i);
+        if !self.recovery.cc.in_recovery(time) {
+            let rtt = self.recovery.rtt.smoothed;
+            self.recovery.cc.grow(size as u64, now, rtt);
+        }
+    }
+
+    /// Settle an acknowledged packet: free its slot, take it out of flight
+    /// and deliver its frames. Returns its size and send time for window
+    /// growth, which the caller applies.
+    pub(super) fn release_acked(&mut self, i: usize) -> (u16, Instant) {
         let p = core::mem::replace(&mut self.recovery.sent[i], SentPacket::EMPTY);
         self.record_ack_time(p.time);
-        self.recovery.cc.on_ack(p.size as u64, p.time);
+        self.recovery.cc.remove(p.size as u64);
         for r in p.ranges.iter() {
             match r.kind {
                 1 => self.crypto_send[p.space.index()].on_ack(r.offset, r.len as u64, false),
@@ -142,6 +183,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                 self.maybe_free(si);
             }
         }
+        (p.size, p.time)
     }
 
     pub(super) fn on_packet_lost(&mut self, i: usize) {
@@ -247,29 +289,47 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             let pc = self
                 .pto_duration()
                 .saturating_mul(recovery::PERSISTENT_CONGESTION_THRESHOLD);
-            // Conservative bounded proof: do not collapse across an ACK or any
-            // still-outstanding packet (including another packet number space).
-            if self.recovery.rtt.has_sample
-                && last.since(first) >= pc
-                && self
-                    .recovery
-                    .first_rtt_sample_at
-                    .is_some_and(|t| t <= first)
-                && self.recovery.ack_history_floor.is_none_or(|t| t < first)
-                && !self
-                    .recovery
-                    .ack_history
-                    .iter()
-                    .any(|&t| t >= first && t <= last)
-                && !self
-                    .recovery
-                    .sent
-                    .iter()
-                    .any(|p| p.used && p.time >= first && p.time <= last)
+            // RFC 9002 §7.6.2 pairs any two lost packets, not just two from
+            // this call: extend the run back to an earlier loss when nothing
+            // in between is acknowledged or still outstanding.
+            let carried = self
+                .recovery
+                .lost_run_start
+                .filter(|&s| s < first && self.lost_run_unbroken(s, last));
+            let start = carried.or(self.lost_run_unbroken(first, last).then_some(first));
+            if let Some(s) = start
+                && last.since(s) >= pc
             {
                 self.recovery.cc.on_persistent_congestion();
+                self.recovery.lost_run_start = None;
+            } else {
+                // An unproven run restarts at the newest loss.
+                self.recovery.lost_run_start = Some(start.unwrap_or(last));
             }
         }
+    }
+
+    /// Conservative bounded proof that every packet sent in `[first, last]`
+    /// was lost: none was acknowledged (as far as the bounded history can
+    /// show) or is still outstanding, in any packet number space, and an RTT
+    /// sample existed before `first` was sent.
+    fn lost_run_unbroken(&self, first: Instant, last: Instant) -> bool {
+        self.recovery.rtt.has_sample
+            && self
+                .recovery
+                .first_rtt_sample_at
+                .is_some_and(|t| t <= first)
+            && self.recovery.ack_history_floor.is_none_or(|t| t < first)
+            && !self
+                .recovery
+                .ack_history
+                .iter()
+                .any(|&t| t >= first && t <= last)
+            && !self
+                .recovery
+                .sent
+                .iter()
+                .any(|p| p.used && p.time >= first && p.time <= last)
     }
 
     // --- streams (receive side) ---

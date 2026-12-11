@@ -252,6 +252,9 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         s.ack_deadline = None;
         s.probes = 0;
         self.recovery.pto_count = 0;
+        // Dropped packets were neither acknowledged nor declared lost, so a
+        // lost run carried across them can no longer be proved.
+        self.recovery.lost_run_start = None;
     }
 
     // --- ACK processing (RFC 9002) ---

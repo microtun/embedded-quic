@@ -22,6 +22,22 @@ fn version_negotiation() {
     assert_eq!(&out[n - 8..n - 4], &VERSION_2.to_be_bytes());
 }
 
+#[test]
+fn version_negotiation_sets_fixed_bit() {
+    // RFC 9000 §17.2.1: servers SHOULD set 0x40 in the Unused field so VN
+    // packets appear to have the Fixed Bit, whatever the trigger's first byte.
+    let mut d = [0u8; 1200];
+    d[1..5].copy_from_slice(&0xbabababau32.to_be_bytes());
+    d[5] = 8;
+    d[14] = 4;
+    let mut out = [0u8; 64];
+    for first in 0x80..=0xffu8 {
+        d[0] = first;
+        write_version_negotiation(&d, &mut out).unwrap();
+        assert_eq!(out[0] & 0xc0, 0xc0, "first byte {first:#04x}");
+    }
+}
+
 mod admission_tests {
     use super::*;
     use crate::PeerAuth;

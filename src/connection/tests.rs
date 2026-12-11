@@ -27,7 +27,7 @@ fn established_full<const P: usize, const D: usize>() -> Connection<'static, 1, 
         TrafficSecret::from_slice(suite, &[2; crypto::MAX_HASH_LEN][..suite.hash_len()]),
     ));
     c.tls.set_complete_for_test(false);
-    c.recovery.cc = NewReno::new();
+    c.recovery.cc = Congestion::new(CFG.congestion_control);
     c.recovery.rtt = Rtt::new(1000);
     c
 }
@@ -762,10 +762,10 @@ fn idle_sender_is_app_limited_and_window_does_not_grow() {
     let mut c = established();
     let mut out = [0; MAX_DATAGRAM];
     while c.poll_transmit(Instant(1000), &mut out).is_some() {}
-    assert!(c.recovery.cc.app_limited);
+    assert!(c.recovery.cc.app_limited());
     let window = c.recovery.cc.window;
     let i = track_sent(&mut c, 1000, 1000);
-    c.on_packet_acked(i);
+    c.on_packet_acked(Instant(2000), i);
     assert_eq!(c.recovery.cc.window, window);
 }
 
@@ -776,10 +776,10 @@ fn cwnd_blocked_sender_grows_window() {
     c.timers.keepalive_pending = true;
     c.recovery.cc.in_flight = c.recovery.cc.window;
     assert!(c.poll_transmit(Instant(1000), &mut out).is_none());
-    assert!(!c.recovery.cc.app_limited);
+    assert!(!c.recovery.cc.app_limited());
     let window = c.recovery.cc.window;
     let i = track_sent(&mut c, 1000, 1000);
-    c.on_packet_acked(i);
+    c.on_packet_acked(Instant(2000), i);
     assert!(c.recovery.cc.window > window);
 }
 
@@ -787,13 +787,13 @@ fn cwnd_blocked_sender_grows_window() {
 fn pacing_blocked_sender_is_not_app_limited() {
     let mut c = established();
     let mut out = [0; MAX_DATAGRAM];
-    c.recovery.cc.app_limited = true;
+    c.recovery.cc.set_app_limited(true, Instant(0));
     c.timers.keepalive_pending = true;
     c.recovery.pacing_credit = 0;
     c.recovery.pacing_at = Some(Instant(5000));
     assert!(c.recovery.cc.available() >= MAX_DATAGRAM as u64);
     assert!(c.poll_transmit(Instant(1000), &mut out).is_none());
-    assert!(!c.recovery.cc.app_limited);
+    assert!(!c.recovery.cc.app_limited());
 }
 
 #[test]
@@ -1075,4 +1075,283 @@ fn client_handshake_completes_after_hello_retry_request() {
     );
     assert!(client.tls.retried_for_test());
     assert_eq!(client.peer_spki_sha256(), Some(&identity.spki_sha256()));
+}
+
+mod congestion_regressions {
+    extern crate std;
+    use super::*;
+    use crate::recovery::CongestionControl;
+    use std::vec::Vec;
+
+    const MSS: u64 = MAX_DATAGRAM as u64;
+    const RTT: u64 = 100_000;
+
+    fn track<const P: usize>(c: &mut Connection<'static, 1, 64, P>, pn: u64, t: u64) -> usize {
+        let i = c.recovery.sent.iter().position(|p| !p.used).unwrap();
+        c.recovery.sent[i] = SentPacket {
+            used: true,
+            space: Application,
+            ack_eliciting: true,
+            size: MAX_DATAGRAM as u16,
+            pn,
+            time: Instant(t),
+            ..SentPacket::EMPTY
+        };
+        c.recovery.cc.on_sent(MSS);
+        i
+    }
+
+    fn ack_one_rtt<const P: usize>(
+        c: &mut Connection<'static, 1, 64, P>,
+        now: &mut u64,
+        pn: &mut u64,
+    ) {
+        let n = (c.recovery.cc.window / MSS).max(1);
+        let step = RTT / n;
+        for _ in 0..n {
+            let i = track(c, *pn, *now);
+            *pn += 1;
+            *now += step;
+            c.on_packet_acked(Instant(*now), i);
+        }
+    }
+
+    /// CUBIC congestion avoidance for 1 s after a loss at 100 MSS; the flight
+    /// drains while window-limited; the application idles for `idle_us`
+    /// (optionally with one straggler ACK); then it resumes with a full
+    /// window. Returns the window after three RTTs.
+    fn window_after_idle(idle_us: u64, straggler_ack: bool) -> u64 {
+        let mut c = established_with::<512>();
+        c.recovery.cc = Congestion::new(CongestionControl::Cubic);
+        c.recovery.rtt = Rtt::new(RTT);
+        let (mut now, mut pn) = (1_000_000u64, 1000u64);
+        c.recovery.cc.window = 100 * MSS;
+        c.recovery
+            .cc
+            .on_congestion_event(Instant(now), Instant(now));
+        let end = now + 1_000_000;
+        while now < end {
+            ack_one_rtt(&mut c, &mut now, &mut pn);
+        }
+        assert_eq!(c.recovery.cc.in_flight, 0);
+        let straggler = straggler_ack.then(|| track(&mut c, pn, now));
+        pn += 1;
+        let mut out = [0; MAX_DATAGRAM];
+        assert!(c.poll_transmit(Instant(now), &mut out).is_none());
+        assert!(c.recovery.cc.app_limited());
+        if let Some(i) = straggler {
+            c.on_packet_acked(Instant(now + 50_000), i);
+        }
+        now += idle_us;
+        let mut ids = Vec::new();
+        while c.recovery.cc.available() >= MSS {
+            ids.push(track(&mut c, pn, now));
+            pn += 1;
+        }
+        c.timers.keepalive_pending = true;
+        assert!(c.poll_transmit(Instant(now), &mut out).is_none());
+        assert!(!c.recovery.cc.app_limited());
+        c.timers.keepalive_pending = false;
+        let step = RTT / ids.len() as u64;
+        for i in ids {
+            now += step;
+            c.on_packet_acked(Instant(now), i);
+        }
+        ack_one_rtt(&mut c, &mut now, &mut pn);
+        ack_one_rtt(&mut c, &mut now, &mut pn);
+        c.recovery.cc.window
+    }
+
+    /// RFC 9438 §4.2: idle time must not advance the cubic curve, whether or
+    /// not any ACK arrives while the sender is idle.
+    #[test]
+    fn cubic_idle_without_acks_does_not_advance_curve() {
+        let busy = window_after_idle(0, false);
+        assert!(window_after_idle(10_000_000, false).abs_diff(busy) < 2 * MSS);
+        assert!(window_after_idle(10_000_000, true).abs_diff(busy) < 2 * MSS);
+    }
+
+    /// A sender held back by sent-packet tracking capacity is app-limited
+    /// even while the pacing timer is also pending.
+    #[test]
+    fn tracking_limited_sender_is_app_limited_while_paced() {
+        for pacing_at in [1_500, 50_000] {
+            let mut c = established();
+            c.recovery.cc.window = 40 * MSS;
+            for pn in 0..(48 - PTO_RESERVE as u64) {
+                track(&mut c, pn, 1000);
+            }
+            assert!(c.recovery.cc.available() >= MSS);
+            c.timers.keepalive_pending = true;
+            c.recovery.pacing_credit = 0;
+            c.recovery.pacing_at = Some(Instant(pacing_at));
+            let mut out = [0; MAX_DATAGRAM];
+            assert!(c.poll_transmit(Instant(2000), &mut out).is_none());
+            assert!(c.recovery.cc.app_limited(), "pacing_at {pacing_at}");
+        }
+    }
+
+    /// RFC 9002 Appendix A.7: RTT update and loss detection run before
+    /// ACK-driven window growth, so an ACK that reveals loss does not grow
+    /// the window first.
+    #[test]
+    fn ack_revealing_loss_does_not_grow_window_first() {
+        for (algo, num, den) in [
+            (CongestionControl::NewReno, 1, 2),
+            (CongestionControl::Cubic, 7, 10),
+        ] {
+            let mut c = established();
+            c.recovery.cc = Congestion::new(algo);
+            c.recovery.rtt = Rtt::new(RTT);
+            c.spaces[Application.index()].next_pn = 5;
+            for pn in 0..5 {
+                track(&mut c, pn, 10_000 + pn);
+            }
+            let w0 = c.recovery.cc.window;
+            // ACK largest 4, first range 1: acknowledges 3..=4, so 0 and 1
+            // are lost by packet threshold.
+            let b = [0x02u8, 4, 0, 0, 1];
+            let (f, _) = frame::parse(&mut Reader::new(&b)).unwrap();
+            let Frame::Ack(a) = f else { panic!() };
+            c.on_ack(Instant(200_000), Application, &a).unwrap();
+            assert_eq!(c.stats.packets_lost, 2);
+            assert_eq!(c.recovery.cc.window, w0 * num / den, "{algo:?}");
+        }
+    }
+    /// The packet just sent took the last normal tracking slot: data is
+    /// still waiting, but sent-packet capacity, not the window, holds it.
+    #[test]
+    fn send_that_fills_tracking_table_is_app_limited() {
+        let mut c = established();
+        c.recovery.cc.window = 40 * MSS;
+        for pn in 0..(48 - PTO_RESERVE as u64) {
+            track(&mut c, pn, 1000);
+        }
+        c.timers.keepalive_pending = true;
+        c.update_app_limited(Instant(1000), true);
+        assert!(c.recovery.cc.app_limited());
+        // With a slot free the same poll means the window is in use.
+        c.recovery.sent[0] = SentPacket::EMPTY;
+        c.recovery.cc.remove(MSS);
+        c.update_app_limited(Instant(1000), true);
+        assert!(!c.recovery.cc.app_limited());
+    }
+
+    /// Below the anti-amplification limit the sender is held back locally,
+    /// not by the window.
+    #[test]
+    fn amplification_limited_sender_is_app_limited() {
+        let mut c = established();
+        c.handshake.address_validated = false;
+        c.path.bytes_rx = 0;
+        c.timers.keepalive_pending = true;
+        c.update_app_limited(Instant(1000), true);
+        assert!(c.recovery.cc.app_limited());
+    }
+
+    fn lost_run_conn() -> Connection<'static, 1, 64> {
+        let mut c = established();
+        c.recovery.rtt.update(1000, 0, true, 0);
+        c.recovery.first_rtt_sample_at = Some(Instant(1));
+        c.recovery.peer_max_ack_delay_us = 0;
+        c.spaces[Application.index()].largest_acked = Some(3);
+        // pn 0 at 1 ms and pn 2 at 21 ms: 20 ms apart, well past
+        // 3 * PTO (about 9 ms).
+        for (pn, t) in [(0, 1000), (2, 21_000)] {
+            track(&mut c, pn, t);
+        }
+        c
+    }
+
+    /// RFC 9002 §7.6.2: two lost packets establish persistent congestion even
+    /// when they are declared lost by different loss detection calls.
+    #[test]
+    fn persistent_congestion_across_loss_batches() {
+        let mut c = lost_run_conn();
+        // pn 0 is past the time threshold; pn 2 is not yet.
+        c.detect_lost(Instant(21_500), Application);
+        assert_eq!(c.stats.packets_lost, 1);
+        assert!(c.recovery.cc.window > recovery::MIN_WINDOW);
+        c.detect_lost(Instant(22_500), Application);
+        assert_eq!(c.stats.packets_lost, 2);
+        assert_eq!(c.recovery.cc.window, recovery::MIN_WINDOW);
+    }
+
+    /// An acknowledgment between the two batches still breaks the run.
+    #[test]
+    fn ack_between_loss_batches_prevents_persistent_congestion() {
+        let mut c = lost_run_conn();
+        c.detect_lost(Instant(21_500), Application);
+        c.record_ack_time(Instant(10_000));
+        c.detect_lost(Instant(22_500), Application);
+        assert_eq!(c.stats.packets_lost, 2);
+        assert!(c.recovery.cc.window > recovery::MIN_WINDOW);
+    }
+
+    /// Window growth uses the RTT sample from the same ACK: two senders whose
+    /// RTT estimates differ only before this ACK's first sample end up with
+    /// the same window.
+    #[test]
+    fn cubic_growth_uses_rtt_from_same_ack() {
+        let window = |prior_rtt: u64| {
+            let mut c = established();
+            c.recovery.cc = Congestion::new(CongestionControl::Cubic);
+            c.recovery.rtt = Rtt::new(prior_rtt);
+            c.recovery.cc.window = 30 * MSS;
+            c.recovery
+                .cc
+                .on_congestion_event(Instant(1000), Instant(1000));
+            c.spaces[Application.index()].next_pn = 21;
+            for pn in 0..21 {
+                track(&mut c, pn, 1_001 + pn);
+            }
+            // Start the epoch, then acknowledge the rest one second later.
+            let i = c.recovery.sent.iter().position(|p| p.pn == 0).unwrap();
+            c.on_packet_acked(Instant(2000), i);
+            let b = [0x02u8, 20, 0, 0, 19]; // acknowledges 1..=20
+            let (f, _) = frame::parse(&mut Reader::new(&b)).unwrap();
+            let Frame::Ack(a) = f else { panic!() };
+            c.on_ack(Instant(1_010_000), Application, &a).unwrap();
+            assert!(c.recovery.rtt.has_sample);
+            c.recovery.cc.window
+        };
+        assert_eq!(window(2_000_000), window(10_000));
+    }
+
+    /// One ACK frame covering many packets grows the window about as much as
+    /// the same packets acknowledged one at a time.
+    #[test]
+    fn aggregated_and_individual_acks_grow_alike() {
+        for algo in [CongestionControl::NewReno, CongestionControl::Cubic] {
+            let setup = || {
+                let mut c = established();
+                c.recovery.cc = Congestion::new(algo);
+                c.recovery.rtt = Rtt::new(RTT);
+                c.recovery.cc.window = 30 * MSS;
+                c.recovery
+                    .cc
+                    .on_congestion_event(Instant(1000), Instant(1000));
+                c.spaces[Application.index()].next_pn = 31;
+                for pn in 1..=30 {
+                    track(&mut c, pn, 2000 + pn);
+                }
+                c
+            };
+            let ack = |c: &mut Connection<'static, 1, 64>, now: u64, largest: u8, first: u8| {
+                let b = [0x02u8, largest, 0, 0, first];
+                let (f, _) = frame::parse(&mut Reader::new(&b)).unwrap();
+                let Frame::Ack(a) = f else { panic!() };
+                c.on_ack(Instant(now), Application, &a).unwrap();
+            };
+            let mut one = setup();
+            ack(&mut one, 500_000, 30, 29);
+            let mut each = setup();
+            for pn in 1..=30u8 {
+                ack(&mut each, 500_000 - 30 + pn as u64, pn, 0);
+            }
+            let (a, b) = (one.recovery.cc.window, each.recovery.cc.window);
+            let reduced = setup().recovery.cc.window;
+            assert!(a > reduced && a.abs_diff(b) < MSS, "{algo:?}: {a} vs {b}");
+        }
+    }
 }

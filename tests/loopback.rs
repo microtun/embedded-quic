@@ -531,3 +531,39 @@ fn congestion_window_grows_only_when_used() {
     assert!(p.client.stats().cwnd > baseline);
     assert!(p.client.stats().cwnd > 4 * INITIAL_WINDOW);
 }
+
+/// Both endpoints of `configs(false)`, switched to CUBIC.
+fn cubic_configs() -> (&'static Config<'static>, &'static Config<'static>) {
+    let (c, s, _, _) = configs(false);
+    let mut cc = Config::new(c.alpn);
+    cc.peer_auth = c.peer_auth;
+    cc.server_name = c.server_name;
+    cc.congestion_control = CongestionControl::Cubic;
+    let mut sc = Config::new(s.alpn);
+    sc.identity = s.identity;
+    sc.congestion_control = CongestionControl::Cubic;
+    (leak(cc), leak(sc))
+}
+
+#[test]
+fn cubic_stream_transfer_with_loss() {
+    let (c, s) = cubic_configs();
+    let mut p = TunedPair::<4, 65536, 48>::new(c, s);
+    p.drop = Box::new(|_, i| i % 17 == 0);
+    transfer(&mut p, 300_000);
+    assert!(p.client.stats().packets_lost > 0);
+    assert!(p.client.stats().cwnd >= 2 * 1200);
+}
+
+#[test]
+fn cubic_window_grows_only_when_used() {
+    let (c, s) = cubic_configs();
+    let mut p = Pair::new(c, s);
+    let baseline = established_cwnd(&mut p);
+    transfer(&mut p, 200_000);
+    assert_eq!(p.client.stats().cwnd, baseline);
+    let mut p = TunedPair::<4, 65536, 48>::new(c, s);
+    let baseline = established_cwnd(&mut p);
+    transfer(&mut p, 200_000);
+    assert!(p.client.stats().cwnd > baseline);
+}

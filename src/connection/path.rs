@@ -217,7 +217,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                 self.on_packet_lost(i);
             }
         }
-        self.recovery.cc = NewReno::new();
+        self.recovery.cc = Congestion::new(self.cfg().congestion_control);
         self.recovery.pacing_at = None;
         self.recovery.pacing_credit = PACING_BURST;
         self.timers.keepalive_pending = false;
@@ -227,6 +227,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         self.recovery.ack_history.clear();
         self.recovery.ack_history_floor = None;
         self.recovery.first_rtt_sample_at = None;
+        self.recovery.lost_run_start = None;
         for s in &mut self.spaces {
             s.loss_time = None;
             s.probes = 0;

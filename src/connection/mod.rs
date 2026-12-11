@@ -9,7 +9,7 @@ use crate::frame::{self, AckFrame, Frame};
 use crate::packet::{self, HeaderForm, LongType, MIN_INITIAL_SIZE, Version};
 use crate::recovery::PacketSpace::{Application, Handshake, Initial};
 use crate::recovery::{
-    self, DataRange, MAX_DATAGRAM, NewReno, PacketSpace, RecoveryState, Rtt, SentPacket, ctrl,
+    self, Congestion, DataRange, MAX_DATAGRAM, PacketSpace, RecoveryState, Rtt, SentPacket, ctrl,
 };
 use crate::stream::{Chunk, CryptoRecv, RecvBuf, RecvError, SendBuf, StreamId};
 use crate::tls::{HandshakeSink, Level, Tls};
@@ -1103,6 +1103,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             PACING_BURST,
             MAX_ACK_DELAY_US,
             DEFAULT_ACK_DELAY_EXPONENT,
+            cfg.congestion_control,
         );
         self.timers = Timers::new(cfg.idle_timeout_ms * 1000, now);
         self.close = CloseState::NEW;
@@ -1385,4 +1386,4 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
 }
 
 #[cfg(test)]
-mod hardening_tests;
+mod tests;

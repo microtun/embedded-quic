@@ -31,6 +31,10 @@ features = ["all-algorithms", "alloc", "defmt"]
 default = ["x25519mlkem768", "ml-dsa-44", "chacha20-poly1305"]
 # Prefer allocator-backed collections over the fixed-capacity fallback.
 alloc = ["ml-kem?/alloc", "ml-dsa?/alloc"]
+# Logging features (mutually exclusive).
+defmt = ["dep:defmt", "defmt-or-log/defmt"]
+# Standard log facade; mutually exclusive with defmt.
+log = ["dep:log", "defmt-or-log/log"]
 
 # Key exchange algorithms (independently selectable).
 secp256r1 = ["dep:p256", "p256/ecdh", "p256/arithmetic"]
@@ -55,13 +59,6 @@ ed25519 = ["dep:ed25519-dalek"]
 ml-dsa-44 = ["dep:ml-dsa"]
 ml-dsa-65 = ["dep:ml-dsa"]
 ml-dsa-87 = ["dep:ml-dsa"]
-
-# Log handshake progress, closes and dropped packets through `defmt`, and
-# derive `defmt::Format` for public types. Messages use the debug and trace
-# levels, so set DEFMT_LOG (for example `DEFMT_LOG=embedded_quic=debug`).
-defmt = ["dep:defmt", "defmt-or-log/defmt"]
-# Standard log facade; mutually exclusive with defmt.
-log = ["dep:log", "defmt-or-log/log"]
 
 # Symmetric encryption algorithms (independently selectable).
 # QUIC Initial and Retry always require AES-128-GCM.
