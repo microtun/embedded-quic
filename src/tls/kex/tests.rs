@@ -66,10 +66,8 @@ mod x25519mlkem768 {
     const ILLEGAL: u64 = CRYPTO_ERROR + alert::ILLEGAL_PARAMETER as u64;
 
     fn offer_bytes(seed: &[u8; 32]) -> [u8; HYBRID_CLIENT_SHARE_LEN] {
-        match KeyShare::client_offer(X25519MLKEM768, seed).unwrap() {
-            KeyShare::HybridOffer(bytes) => bytes,
-            _ => panic!("wrong share layout"),
-        }
+        let offer = KeyShare::client_offer(X25519MLKEM768, seed).unwrap();
+        offer.as_slice().try_into().expect("offer layout")
     }
 
     fn reply_bytes(
@@ -77,10 +75,8 @@ mod x25519mlkem768 {
         seed: &[u8; 32],
     ) -> ([u8; HYBRID_SERVER_SHARE_LEN], SharedSecret) {
         let share = KeyShare::parse(X25519MLKEM768, offer, true).unwrap();
-        match KeyShare::server_agree(&share, seed).ok().unwrap() {
-            (KeyShare::HybridReply(bytes), shared) => (bytes, shared),
-            _ => panic!("wrong share layout"),
-        }
+        let (reply, shared) = KeyShare::server_agree(&share, seed).ok().unwrap();
+        (reply.as_slice().try_into().expect("reply layout"), shared)
     }
 
     fn client_secret(
@@ -103,7 +99,9 @@ mod x25519mlkem768 {
         // Recompute each part independently: ML-KEM first, then X25519,
         // in both key shares and in the shared secret.
         let (client, server) = (scalar(&client_seed), scalar(&server_seed));
-        assert_eq!(offer[..MLKEM768_EK_LEN], kem::offer(&client_seed));
+        let mut ek = [0; MLKEM768_EK_LEN];
+        kem::offer(&client_seed, &mut ek);
+        assert_eq!(offer[..MLKEM768_EK_LEN], ek);
         assert_eq!(offer[MLKEM768_EK_LEN..], x25519_base(&client));
         assert_eq!(reply[MLKEM768_CT_LEN..], x25519_base(&server));
         let mut kem_secret = SharedSecret::EMPTY;

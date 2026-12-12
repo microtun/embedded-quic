@@ -20,10 +20,9 @@ macro_rules! standalone_mlkem {
                 $kem::DecapsulationKey::from_seed(Seed::from(*key_seed))
             }
 
-            pub(in crate::tls::kex) fn offer(seed: &[u8; 32]) -> [u8; $ek_len] {
-                let mut out = [0; $ek_len];
+            /// Write our encapsulation key into `out`.
+            pub(in crate::tls::kex) fn offer(seed: &[u8; 32], out: &mut [u8; $ek_len]) {
                 out.copy_from_slice(&decapsulation_key(seed).encapsulation_key().to_bytes());
-                out
             }
 
             pub(in crate::tls::kex) fn client_agree(
@@ -38,11 +37,13 @@ macro_rules! standalone_mlkem {
                 shared.push(&mut k);
             }
 
+            /// Encapsulate to the client's key, writing the ciphertext into `out`.
             pub(in crate::tls::kex) fn server_agree(
                 seed: &[u8; 32],
                 offer: &[u8; $ek_len],
                 shared: &mut SharedSecret,
-            ) -> Result<[u8; $ct_len], TransportError> {
+                out: &mut [u8; $ct_len],
+            ) -> Result<(), TransportError> {
                 let ek = Key::<$kem::EncapsulationKey>::try_from(offer.as_slice()).unwrap();
                 // FIPS 203 §7.2 requires rejecting noncanonical public keys.
                 let ek = $kem::EncapsulationKey::new(&ek)
@@ -52,9 +53,8 @@ macro_rules! standalone_mlkem {
                 hkdf_expand_label(&*prk, b"mlkem encaps", &[], &mut *randomness);
                 let (ct, mut k) = ek.encapsulate_deterministic(&B32::from(*randomness));
                 shared.push(&mut k);
-                let mut out = [0; $ct_len];
                 out.copy_from_slice(&ct);
-                Ok(out)
+                Ok(())
             }
         }
     };

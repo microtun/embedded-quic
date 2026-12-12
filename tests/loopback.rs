@@ -104,46 +104,6 @@ fn handshake_mutual_auth_key_type_pairs(extended: bool) {
     }
 }
 
-#[cfg(any(feature = "ml-dsa-44", feature = "ml-dsa-65", feature = "ml-dsa-87"))]
-#[test]
-fn ml_dsa_handshakes_with_loss() {
-    let kinds = [
-        #[cfg(feature = "ml-dsa-44")]
-        KeyKind::MlDsa44,
-        #[cfg(feature = "ml-dsa-65")]
-        KeyKind::MlDsa65,
-        #[cfg(feature = "ml-dsa-87")]
-        KeyKind::MlDsa87,
-    ];
-    for kind in kinds {
-        for version in [Version::V1, Version::V2] {
-            let (c, s, spk, cpk) = configs_with(true, version, kind, kind);
-            let mut p = Pair::new(c, s);
-            let mut server_packets = 0;
-            p.drop = Box::new(move |from_client, _| {
-                if !from_client {
-                    server_packets += 1;
-                    return server_packets == 2;
-                }
-                false
-            });
-            p.run_until(60_000, |p| {
-                p.client.is_handshake_confirmed() && p.server.is_established()
-            });
-            assert_eq!(
-                p.client.peer_spki_sha256(),
-                Some(&spk),
-                "{kind:?}/{version:?}"
-            );
-            assert_eq!(
-                p.server.peer_spki_sha256(),
-                Some(&cpk),
-                "{kind:?}/{version:?}"
-            );
-        }
-    }
-}
-
 #[test]
 fn wrong_pin_rejected_for_all_key_types() {
     for &kind in KEY_KINDS {
@@ -529,7 +489,12 @@ fn congestion_window_grows_only_when_used() {
     let baseline = established_cwnd(&mut p);
     transfer(&mut p, 200_000);
     assert!(p.client.stats().cwnd > baseline);
-    assert!(p.client.stats().cwnd > 4 * INITIAL_WINDOW);
+    // It grows until it's as large as the 32 normal sent-packet slots can
+    // carry, and no further: a larger window could never be filled.
+    const TRACKABLE: u64 = 32 * 1200;
+    let cwnd = p.client.stats().cwnd;
+    assert!(cwnd > 3 * INITIAL_WINDOW, "{cwnd}");
+    assert!(cwnd < 2 * TRACKABLE, "{cwnd}");
 }
 
 /// Both endpoints of `configs(false)`, switched to CUBIC.
@@ -566,4 +531,173 @@ fn cubic_window_grows_only_when_used() {
     let baseline = established_cwnd(&mut p);
     transfer(&mut p, 200_000);
     assert!(p.client.stats().cwnd > baseline);
+}
+
+/// Has the server read everything on `id`, then lets 100 ms pass with nothing
+/// in flight, so flow control, pacing and delayed ACKs are all idle.
+fn settle<const S: usize, const B: usize, const P: usize>(
+    p: &mut TunedPair<S, B, P>,
+    id: StreamId,
+) {
+    p.run_until(5000, |p| {
+        let mut b = [0u8; 1500];
+        while matches!(p.server.stream_read(id, &mut b), Ok((n, _)) if n > 0) {}
+        !p.step()
+    });
+    p.now = p.now.add_us(100_000);
+    p.client.handle_timeout(p.now);
+    p.server.handle_timeout(p.now);
+    p.run_until(5000, |p| !p.step());
+}
+
+/// Packets the client sends at the current instant, delivered to the server.
+fn flush_client<const S: usize, const B: usize, const P: usize>(
+    p: &mut TunedPair<S, B, P>,
+) -> usize {
+    let mut buf = [0u8; 1500];
+    let mut n = 0;
+    while let Some(len) = p.client.poll_transmit(p.now, &mut buf) {
+        p.server.handle_datagram(p.now, &mut buf[..len]);
+        n += 1;
+    }
+    n
+}
+
+#[test]
+fn full_send_buffer_elicits_immediate_ack() {
+    let (c, s, _, _) = configs(false);
+    // A send buffer smaller than one packet: everything written goes out in
+    // one packet, and the stream then waits for its ACK.
+    let mut p = TunedPair::<4, 512, 48>::new(c, s);
+    p.run_until(5000, |p| {
+        p.client.is_established() && p.server.is_handshake_confirmed()
+    });
+    drain(&mut p.client);
+    drain(&mut p.server);
+    let id = p.client.open_bidi().unwrap();
+    let mut buf = [0u8; 1500];
+
+    // Room left in the buffer: no extra packet.
+    settle(&mut p, id);
+    assert_eq!(p.client.stream_write(id, &[1; 100], false).unwrap(), 100);
+    assert_eq!(flush_client(&mut p), 1);
+    p.run_until(5000, |p| {
+        !p.step() && p.client.stream_send_capacity(id).unwrap() == 512
+    });
+    settle(&mut p, id);
+
+    // Buffer full: the data packet is followed by a PING, so the receiver has
+    // two ack-eliciting packets and acknowledges without waiting.
+    assert_eq!(p.client.stream_write(id, &[2; 600], false).unwrap(), 512);
+    assert_eq!(flush_client(&mut p), 2);
+    let len = p
+        .server
+        .poll_transmit(p.now, &mut buf)
+        .expect("receiver should ACK immediately");
+    p.client.handle_datagram(p.now, &mut buf[..len]);
+    assert_eq!(p.client.stats().bytes_in_flight, 0);
+}
+
+#[test]
+fn streams_share_packets_equally_despite_empty_slots() {
+    let (c, s, _, _) = configs(false);
+    // Eight slots, two sending streams: most slots are empty.
+    let mut p = TunedPair::<8, 16384, 128>::new(c, s);
+    p.run_until(5000, |p| {
+        p.client.is_established() && p.server.is_established()
+    });
+    drain(&mut p.client);
+    drain(&mut p.server);
+    let ids = [p.client.open_bidi().unwrap(), p.client.open_bidi().unwrap()];
+    let chunk = [7u8; 4096];
+    let mut got = std::collections::HashMap::new();
+    let mut buf = [0u8; 4096];
+    p.run_until(60_000, |p| {
+        for &id in &ids {
+            while p.client.stream_write(id, &chunk, false).unwrap_or(0) > 0 {}
+        }
+        while let Some(e) = p.server.poll_event() {
+            if let Event::StreamOpened(id) = e {
+                got.insert(id, 0usize);
+            }
+        }
+        for (&id, n) in got.iter_mut() {
+            while let Ok((len, _)) = p.server.stream_read(id, &mut buf) {
+                if len == 0 {
+                    break;
+                }
+                *n += len;
+            }
+        }
+        got.values().sum::<usize>() >= 2_000_000
+    });
+    let counts: Vec<usize> = got.values().copied().collect();
+    assert_eq!(counts.len(), 2);
+    let (lo, hi) = (counts[0].min(counts[1]), counts[0].max(counts[1]));
+    assert!(
+        hi as f64 <= lo as f64 * 1.1,
+        "unequal shares between two streams: {counts:?}"
+    );
+}
+
+/// A sender that always has data queued but takes only one datagram per
+/// millisecond, though pacing would release more, as one short of CPU would.
+/// Its window is never full, so it must not keep growing (RFC 9002 §7.8).
+fn window_tracks_flight_for_slow_sender(cubic: bool) {
+    let (c, s) = if cubic {
+        cubic_configs()
+    } else {
+        let (c, s, _, _) = configs(false);
+        (c, s)
+    };
+    let mut p = TunedPair::<4, 262_144, 1024>::new(c, s);
+    p.run_until(5000, |p| {
+        p.client.is_established() && p.server.is_established()
+    });
+    drain(&mut p.client);
+    drain(&mut p.server);
+    let id = p.client.open_bidi().unwrap();
+    let chunk = [3u8; 16384];
+    let mut buf = [0u8; 1500];
+    let mut rbuf = [0u8; 16384];
+    let mut max_flight = 0;
+    let mut sent = 0;
+    for _ in 0..3000 {
+        while p.client.stream_write(id, &chunk, false).unwrap_or(0) > 0 {}
+        if let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
+            sent += 1;
+            p.server.handle_datagram(p.now, &mut buf[..n]);
+        }
+        max_flight = max_flight.max(p.client.stats().bytes_in_flight);
+        while let Ok((n, _)) = p.server.stream_read(id, &mut rbuf) {
+            if n == 0 {
+                break;
+            }
+        }
+        p.server.handle_timeout(p.now);
+        while let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
+            p.client.handle_datagram(p.now, &mut buf[..n]);
+        }
+        p.now = p.now.add_us(1000);
+        p.client.handle_timeout(p.now);
+    }
+    assert!(
+        sent > 2500,
+        "sender should send about once per round: {sent}"
+    );
+    let cwnd = p.client.stats().cwnd;
+    assert!(
+        cwnd <= 2 * max_flight + 20_000,
+        "cwnd {cwnd} B grew far past the most ever in flight, {max_flight} B"
+    );
+}
+
+#[test]
+fn window_tracks_flight_for_slow_sender_new_reno() {
+    window_tracks_flight_for_slow_sender(false);
+}
+
+#[test]
+fn window_tracks_flight_for_slow_sender_cubic() {
+    window_tracks_flight_for_slow_sender(true);
 }

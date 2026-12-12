@@ -8,6 +8,11 @@ pub(super) struct Timers {
     pub(super) idle_timeout_us: u64,
     pub(super) idle_deadline: Option<Instant>,
     pub(super) keepalive_pending: bool,
+    /// Ack-eliciting 1-RTT packets sent since an ACK last acknowledged
+    /// something new.
+    pub(super) eliciting_since_ack: u16,
+    /// Send a PING so the peer's ACK isn't delayed (see `on_eliciting_sent`).
+    pub(super) ack_nudge_pending: bool,
     pub(super) ack_eliciting_since_rx: bool,
     pub(super) last_ack_eliciting_tx: Instant,
 }
@@ -24,6 +29,8 @@ impl Timers {
                 None
             },
             keepalive_pending: false,
+            eliciting_since_ack: 0,
+            ack_nudge_pending: false,
             ack_eliciting_since_rx: false,
             last_ack_eliciting_tx: now,
         }
@@ -283,7 +290,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             self.spaces[sp.index()].probes = PTO_PROBE_COUNT;
         }
         if sp != Application {
-            self.crypto_send[sp.index()].requeue_unacked();
+            self.crypto_send.requeue_unacked(sp);
         } else {
             // Retransmit the oldest unacknowledged stream data in the probe.
             for s in self

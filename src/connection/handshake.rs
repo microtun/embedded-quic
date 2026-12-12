@@ -77,6 +77,12 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             }
             return Ok(Reassembly::Stored); // higher receive keys are not normally available
         }
+        // Freed once the handshake is confirmed (`alloc` only), and allocated
+        // again for post-handshake messages. Without memory, drop the packet
+        // unacknowledged so that the peer resends it.
+        if self.crypto_rx.allocate().is_err() {
+            return Ok(Reassembly::Fragmented);
+        }
         match self.crypto_rx.insert(offset, data) {
             Ok(()) => {}
             Err(RecvError::Fragmented) => return Ok(Reassembly::Fragmented),
@@ -126,7 +132,26 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                 break;
             }
         }
+        if self.handshake.confirmed {
+            self.release_crypto_rx_if_drained();
+        }
         Ok(Reassembly::Stored)
+    }
+
+    /// Once the handshake is confirmed, the Initial and Handshake levels are
+    /// gone and only post-handshake messages (a client's session tickets) can
+    /// still arrive. With `alloc`, free the handshake CRYPTO buffers then;
+    /// without it, this only empties the send buffers.
+    pub(super) fn release_crypto_buffers(&mut self) {
+        self.crypto_send.release();
+        self.release_crypto_rx_if_drained();
+    }
+
+    /// Free the receive buffer unless it holds part of a message.
+    fn release_crypto_rx_if_drained(&mut self) {
+        if !self.crypto_rx.has_unconsumed() {
+            self.crypto_rx.release();
+        }
     }
 
     pub(super) fn after_tls(&mut self, now: Instant) -> Result<(), TransportError> {
@@ -229,6 +254,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         self.issue_local_cid();
         self.discard_space(Initial);
         self.discard_space(Handshake);
+        self.release_crypto_buffers();
     }
 
     pub(super) fn discard_space(&mut self, sp: PacketSpace) {

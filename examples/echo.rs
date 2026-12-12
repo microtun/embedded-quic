@@ -2,7 +2,7 @@
 //!
 //!     cargo run --example echo
 //!
-//! Defaults: X25519MLKEM768, ML-DSA-44 and ChaCha20-Poly1305.
+//! Defaults: SecP384r1MLKEM1024, ECDSA P-384 and ChaCha20-Poly1305.
 //! Measure handshake stack usage before deploying on an MCU.
 
 use embedded_quic::{Config, Connection, Event, Identity, Instant, PeerAuth};
@@ -26,21 +26,11 @@ fn identity() -> Identity {
         let mut k = [0u8; 48];
         rng(&mut k);
         // Select the strongest enabled signature scheme for this demo.
-        #[cfg(feature = "ml-dsa-87")]
-        let id = Some(Identity::from_ml_dsa_87_seed(k[..32].try_into().unwrap()));
-        #[cfg(all(not(feature = "ml-dsa-87"), feature = "ml-dsa-65"))]
-        let id = Some(Identity::from_ml_dsa_65_seed(k[..32].try_into().unwrap()));
-        #[cfg(all(
-            not(any(feature = "ml-dsa-87", feature = "ml-dsa-65")),
-            feature = "ml-dsa-44"
-        ))]
-        let id = Some(Identity::from_ml_dsa_44_seed(k[..32].try_into().unwrap()));
-        #[cfg(all(not(ml_dsa), feature = "ecdsa-p384"))]
+        #[cfg(feature = "ecdsa-p384")]
         let id = Identity::from_p384_secret(&k);
-        #[cfg(all(not(ml_dsa), not(feature = "ecdsa-p384"), feature = "ed25519"))]
+        #[cfg(all(not(feature = "ecdsa-p384"), feature = "ed25519"))]
         let id = Some(Identity::from_ed25519_secret(k[..32].try_into().unwrap()));
         #[cfg(all(
-            not(ml_dsa),
             not(feature = "ecdsa-p384"),
             not(feature = "ed25519"),
             feature = "ecdsa-p256"

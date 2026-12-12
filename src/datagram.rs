@@ -1,5 +1,7 @@
 //! Fixed-capacity queue of whole unreliable datagrams (RFC 9221).
 
+use crate::collections::FixedArray;
+
 /// Bytes stored ahead of each payload: its length as a big-endian `u16`.
 const RECORD_HEADER: usize = 2;
 
@@ -7,7 +9,7 @@ const RECORD_HEADER: usize = 2;
 /// length followed by the payload, and may wrap around the end of the ring,
 /// so the full capacity is usable regardless of where the head is.
 pub(crate) struct DatagramQueue<const N: usize> {
-    data: [u8; N],
+    data: FixedArray<u8, N>,
     head: usize,
     used: usize,
     count: usize,
@@ -26,11 +28,23 @@ impl<const N: usize> DatagramQueue<N> {
 
     pub(crate) const fn new() -> Self {
         Self {
-            data: [0; N],
+            data: FixedArray::new(),
             head: 0,
             used: 0,
             count: 0,
         }
+    }
+
+    /// Allocate the ring (`alloc` only); see [`FixedArray::allocate`].
+    pub(crate) fn allocate(&mut self) -> Result<(), ()> {
+        self.data.allocate()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocated() -> Self {
+        let mut q = Self::new();
+        q.allocate().unwrap();
+        q
     }
 
     pub(crate) fn clear(&mut self) {
@@ -114,7 +128,7 @@ mod tests {
 
     #[test]
     fn fifo_with_wraparound() {
-        let mut q = DatagramQueue::<16>::new();
+        let mut q = DatagramQueue::<16>::allocated();
         assert_eq!(DatagramQueue::<16>::MAX_PAYLOAD, 14);
         assert!(q.push(b"hello"));
         assert!(q.push(b"world!"));
@@ -137,7 +151,7 @@ mod tests {
 
     #[test]
     fn rejects_oversized_and_short_output() {
-        let mut q = DatagramQueue::<16>::new();
+        let mut q = DatagramQueue::<16>::allocated();
         assert!(!q.push(&[0; 15]));
         assert!(q.push(&[7; 14]));
         let mut short = [0u8; 13];
@@ -150,12 +164,12 @@ mod tests {
 
     #[test]
     fn empty_payloads_and_zero_capacity() {
-        let mut q = DatagramQueue::<4>::new();
+        let mut q = DatagramQueue::<4>::allocated();
         assert!(q.push(b""));
         assert!(q.push(b""));
         assert!(!q.push(b""));
         assert_eq!(q.pop_into(&mut []), Some(0));
-        let mut none = DatagramQueue::<0>::new();
+        let mut none = DatagramQueue::<0>::allocated();
         assert_eq!(DatagramQueue::<0>::MAX_PAYLOAD, 0);
         assert!(!none.push(b""));
         assert_eq!(none.front_len(), None);
@@ -167,7 +181,7 @@ mod tests {
         use std::collections::VecDeque;
         use std::vec::Vec;
 
-        let mut q = DatagramQueue::<37>::new();
+        let mut q = DatagramQueue::<37>::allocated();
         let mut model: VecDeque<Vec<u8>> = VecDeque::new();
         let mut used = 0;
         let mut out = [0u8; 37];

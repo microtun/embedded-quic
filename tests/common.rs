@@ -15,12 +15,6 @@ pub enum KeyKind {
     P384,
     #[cfg(feature = "ed25519")]
     Ed25519,
-    #[cfg(feature = "ml-dsa-44")]
-    MlDsa44,
-    #[cfg(feature = "ml-dsa-65")]
-    MlDsa65,
-    #[cfg(feature = "ml-dsa-87")]
-    MlDsa87,
 }
 
 pub const KEY_KINDS: &[KeyKind] = &[
@@ -30,12 +24,6 @@ pub const KEY_KINDS: &[KeyKind] = &[
     KeyKind::P384,
     #[cfg(feature = "ed25519")]
     KeyKind::Ed25519,
-    #[cfg(feature = "ml-dsa-44")]
-    KeyKind::MlDsa44,
-    #[cfg(feature = "ml-dsa-65")]
-    KeyKind::MlDsa65,
-    #[cfg(feature = "ml-dsa-87")]
-    KeyKind::MlDsa87,
 ];
 
 /// A random identity of the given type, from random secret material (the first 32 bytes for 32-byte keys).
@@ -50,12 +38,6 @@ pub fn identity_with_secret(kind: KeyKind) -> (&'static Identity, [u8; 48]) {
             KeyKind::P384 => Identity::from_p384_secret(&k),
             #[cfg(feature = "ed25519")]
             KeyKind::Ed25519 => Some(Identity::from_ed25519_secret(k[..32].try_into().unwrap())),
-            #[cfg(feature = "ml-dsa-44")]
-            KeyKind::MlDsa44 => Some(Identity::from_ml_dsa_44_seed(k[..32].try_into().unwrap())),
-            #[cfg(feature = "ml-dsa-65")]
-            KeyKind::MlDsa65 => Some(Identity::from_ml_dsa_65_seed(k[..32].try_into().unwrap())),
-            #[cfg(feature = "ml-dsa-87")]
-            KeyKind::MlDsa87 => Some(Identity::from_ml_dsa_87_seed(k[..32].try_into().unwrap())),
         };
         if let Some(id) = id {
             return (Box::leak(Box::new(id)), k);

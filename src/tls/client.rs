@@ -55,8 +55,10 @@ impl Tls {
         cookie: Option<&[u8]>,
         sink: &mut dyn HandshakeSink,
     ) -> Result<(), TransportError> {
-        let share = KeyShare::client_offer(self.share_group, &self.ecdhe)?;
+        let share_len = share_len(self.share_group, true)
+            .ok_or(TransportError::internal("tls: unknown local group"))?;
         let mut buf = [0u8; CLIENT_HELLO_BUF];
+        let mut share_at = 0;
         let mut w = Writer::new(&mut buf);
         (|| -> Result<(), BufferFull> {
             w.u8(hs::CLIENT_HELLO)?;
@@ -114,7 +116,12 @@ impl Tls {
                     w.u16(ext::SUPPORTED_VERSIONS)?;
                     w.vec16(|w| w.vec8(|w| w.u16(TLS13)))?;
                     w.u16(ext::KEY_SHARE)?;
-                    w.vec16(|w| w.vec16(|w| share.write(w)))?;
+                    w.vec16(|w| {
+                        w.vec16(|w| {
+                            share_at = KeyShare::write_entry(w, self.share_group, share_len)?;
+                            Ok(())
+                        })
+                    })?;
                     if let Some(cookie) = cookie {
                         w.u16(ext::COOKIE)?;
                         w.vec16(|w| w.vec16(|w| w.bytes(cookie)))?;
@@ -126,6 +133,9 @@ impl Tls {
         })()
         .map_err(full)?;
         let n = w.len();
+        // Generate the share in place, rather than in a separate buffer.
+        let share = &mut buf[share_at..share_at + share_len];
+        KeyShare::client_offer_into(self.share_group, &self.ecdhe, share)?;
         self.emit(sink, Level::Initial, &buf[..n])
     }
 

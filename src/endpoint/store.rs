@@ -41,8 +41,9 @@ pub trait SlotStore<'a, A, const S: usize, const B: usize, const P: usize = 48, 
 }
 
 /// Fixed array of `N` connection slots, reserved up front.
-/// No allocator is needed without the `alloc` feature; with `alloc` enabled,
-/// the connections themselves use allocator-backed bounded collections.
+/// No allocator is needed without the `alloc` feature. With `alloc` enabled,
+/// each slot is a few kilobytes and a connection's buffers are allocated on
+/// the heap when it is accepted.
 pub struct ArrayStore<
     'a,
     A,
@@ -110,9 +111,10 @@ impl<'a, A, const N: usize, const S: usize, const B: usize, const P: usize, cons
 
 /// Connections allocated on demand, up to `max` at once (requires `alloc`).
 ///
-/// Allocation is fallible: if the allocator cannot provide a slot, the
-/// endpoint drops the datagram instead of aborting. Construction can require an intermediate
-/// stack allocation depending on optimization.
+/// Allocation is fallible: if the allocator cannot provide a slot or a
+/// connection's buffers, the endpoint drops the datagram instead of aborting.
+/// A slot is a few kilobytes; the connection's buffers are allocated on the
+/// heap when it is accepted.
 #[cfg(feature = "alloc")]
 pub struct HeapStore<'a, A, const S: usize, const B: usize, const P: usize = 48, const D: usize = 0>
 {

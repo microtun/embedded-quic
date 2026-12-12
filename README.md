@@ -1,11 +1,11 @@
 # embedded-quic
 
-A `no_std` QUIC client and server for microcontrollers. Post-quantum by default.
+A `no_std` QUIC client and server for microcontrollers. Post-quantum key exchange by default.
 No heap, no `unsafe`, no I/O.
 
 - **Sans-io.** You bring the socket, the clock and the RNG. The library only turns datagrams in into datagrams out.
 - **No allocator.** Every buffer has a size fixed at compile time, and a connection is a plain value you can put in a `static`. `alloc` is optional.
-- **Post-quantum out of the box.** X25519MLKEM768 key exchange, ML-DSA-44 signatures, ChaCha20-Poly1305.
+- **Post-quantum key exchange by default.** SecP384r1MLKEM1024 key exchange, ECDSA P-384 signatures, ChaCha20-Poly1305.
 - **Pinned keys, not certificates.** TLS 1.3 with raw public keys (RFC 7250). A peer is authenticated by the SHA-256 hash of its public key, with no X.509 and no CA store.
 
 ## Usage
@@ -73,7 +73,7 @@ fn run(
 }
 ```
 
-A server runs the same loop, starting with `Connection::accept`, or hands routing for many connections to `Endpoint`. Make its key with `Identity::from_ml_dsa_44_seed` and give clients `identity.spki_sha256()` to pin.
+A server runs the same loop, starting with `Connection::accept`, or hands routing for many connections to `Endpoint`. Make its key with `Identity::from_p384_secret` and give clients `identity.spki_sha256()` to pin.
 
 NewReno is the congestion controller unless you set `cfg.congestion_control = CongestionControl::Cubic`. CUBIC regains its window faster after a loss on long, fast paths; on short paths it behaves like NewReno. Each endpoint picks its own; the peer doesn't need to match. Either controller grows its window only while the window is what limits sending, so CUBIC helps only once `B` and `P` (see [Sizing](#sizing)) are large enough not to cap the flight first.
 
@@ -90,7 +90,20 @@ All memory is set by the const generics on `Connection<'a, S, B, P, D>`:
 | `P` | Sent-packet slots, 16 of them reserved for probes | 48 |
 | `D` | Datagram queue each way, in bytes (0 disables datagrams) | 0 |
 
+Without `alloc`, all of this memory is inline in the `Connection` value. With `alloc`, the buffers sized by `B`, `P` and `D` are allocated on the heap when `connect` or `accept` first starts the connection, and reused if it starts again; if that allocation fails, they return `Error::WouldBlock`. The handshake's CRYPTO buffers (about 11 KB with the default algorithms) are allocated the same way and freed once the handshake is confirmed. The `Connection` value is then a few kilobytes plus about 320 bytes per stream slot, whatever `B`, `P` and `D` are, so `new_boxed` never builds a large value on the stack.
+
 Choose them from your bandwidth-delay product. Each stream moves at most `B` bytes per round trip, the connection at most `S × B`, and no more than `P − 16` packets are in flight at once. With the defaults, one stream carries about 20 KB/s over a 100 ms link. The default `P` alone caps the flight at 32 × 1200 bytes, about 3 Mbit/s at 100 ms, whatever the congestion window; to let a larger window carry traffic, raise `S × B` and `P − 16` to cover your bandwidth-delay product.
+
+## Performance
+
+The `perf/` tool in the repository measures goodput between two hosts. On loopback on a TUXEDO InfinityBook Pro 14 laptop (AMD Ryzen 7 8845HS, Linux), with one connection, 8 streams, host-sized buffers (`S`=18, `B`=256 KiB, `P`=1024) and the default features:
+
+| Congestion control | Goodput | Loss | Overhead | Stream fairness |
+|---|---|---|---|---|
+| CUBIC | 1.53 Gbit/s | 0 % | 3.0 % | 1.0000 |
+| NewReno | 1.48 Gbit/s | 0 % | 3.0 % | 1.0000 |
+
+Not a bad result for a microcontroller-oriented QUIC implementation.
 
 ## Features
 
@@ -98,8 +111,8 @@ Enable any combination, as long as there is at least one key exchange, one signa
 
 | | |
 |--------------|---|
-| Key exchange | **`x25519mlkem768`**, `secp256r1mlkem768`, `secp384r1mlkem1024`, `ml-kem-768`, `ml-kem-1024`, `x25519`, `secp256r1`, `secp384r1` |
-| Signatures | **`ml-dsa-44`**, `ml-dsa-65`, `ml-dsa-87`, `ed25519`, `ecdsa-p256`, `ecdsa-p384` |
+| Key exchange | **`secp384r1mlkem1024`**, `x25519mlkem768`, `secp256r1mlkem768`, `ml-kem-768`, `ml-kem-1024`, `x25519`, `secp256r1`, `secp384r1` |
+| Signatures | **`ecdsa-p384`**, `ecdsa-p256`, `ed25519` |
 | Ciphers | **`chacha20-poly1305`**, `aes-128-gcm`, `aes-256-gcm` |
 | Other | `alloc`, `defmt` or `log` (pick one), `all-algorithms` |
 
@@ -109,7 +122,7 @@ Enable any combination, as long as there is at least one key exchange, one signa
 - Version Negotiation and the version information transport parameter ([RFC 9368])
 - TLS 1.3 ([RFC 8446]) with raw public keys ([RFC 7250]), optional client authentication, ALPN ([RFC 7301]) and SNI ([RFC 6066])
 - Hybrid post-quantum key exchange ([RFC 10024]) and standalone ML-KEM ([draft-ietf-tls-mlkem])
-- ML-DSA signatures ([draft-ietf-tls-mldsa]) with keys as in [RFC 9881], plus Ed25519 and ECDSA
+- ECDSA (P-256, P-384) and Ed25519 signatures
 - Bidirectional and unidirectional streams, with stream and connection flow control
 - Unreliable datagrams ([RFC 9221])
 - NewReno congestion control with pacing ([RFC 9002 §7]), or CUBIC ([RFC 9438])
@@ -146,10 +159,8 @@ Enable any combination, as long as there is at least one key exchange, one signa
 [RFC 9368]: https://www.rfc-editor.org/rfc/rfc9368
 [RFC 9369]: https://www.rfc-editor.org/rfc/rfc9369
 [RFC 9438]: https://www.rfc-editor.org/rfc/rfc9438
-[RFC 9881]: https://www.rfc-editor.org/rfc/rfc9881
 [RFC 10024]: https://www.rfc-editor.org/rfc/rfc10024
 [draft-ietf-tls-mlkem]: https://datatracker.ietf.org/doc/draft-ietf-tls-mlkem/
-[draft-ietf-tls-mldsa]: https://datatracker.ietf.org/doc/draft-ietf-tls-mldsa/
 
 ## License
 

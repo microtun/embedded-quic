@@ -40,7 +40,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Published defaults: X25519MLKEM768, ML-DSA-44, ChaCha20-Poly1305.
+          # Published defaults: SecP384r1MLKEM1024, ECDSA P-384, ChaCha20-Poly1305.
+          # rustls lacks this group, so the interop tests are skipped here;
+          # the all-algorithms profiles still run them.
           - name: default
             features: ''
           # Classical P-256 only: no HKDF-derived ephemeral keys, no post-quantum code.
@@ -52,12 +54,12 @@ jobs:
           # P-384 ECDHE/ECDSA with SHA-384 and AES-256.
           - name: p384-aes256
             features: --no-default-features --features secp384r1,ecdsa-p384,aes-256-gcm
-          # Standalone ML-KEM without ECDHE or hybrids; ML-DSA-65 alone.
+          # Standalone ML-KEM without ECDHE or hybrids; ECDSA P-256 alone.
           - name: standalone-mlkem
-            features: --no-default-features --features ml-kem-768,ml-kem-1024,ml-dsa-65,chacha20-poly1305
-          # NIST hybrids without their standalone curves or KEMs; ML-DSA-87 alone.
+            features: --no-default-features --features ml-kem-768,ml-kem-1024,ecdsa-p256,chacha20-poly1305
+          # NIST hybrids without their standalone curves or KEMs; ECDSA P-384 alone.
           - name: nist-hybrids
-            features: --no-default-features --features secp256r1mlkem768,secp384r1mlkem1024,ml-dsa-87,aes-256-gcm
+            features: --no-default-features --features secp256r1mlkem768,secp384r1mlkem1024,ecdsa-p384,aes-256-gcm
           # Every algorithm with fixed-capacity collections: maximum buffer sizes.
           - name: all-algorithms-no-alloc
             features: --no-default-features --features all-algorithms

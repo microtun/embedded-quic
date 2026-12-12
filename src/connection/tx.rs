@@ -23,12 +23,13 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             return true;
         }
         if sp != Application {
-            return self.crypto_send[sp.index()].has_pending(u64::MAX);
+            return self.crypto_send.has_pending(sp);
         }
         if self.handshake.done_frame == Pending::Pending
             || self.path.response.is_some()
             || self.path.migration_ping
             || self.timers.keepalive_pending
+            || self.timers.ack_nudge_pending
             || self
                 .path
                 .local_ids
@@ -52,6 +53,26 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                         && s.send.has_pending(s.peer_max)
                         && (fresh_budget > 0 || s.send.next_chunk(1, s.peer_max, 0).is_some())))
         })
+    }
+
+    /// Called after each ack-eliciting 1-RTT packet. A receiver may hold its
+    /// ACK for up to `max_ack_delay` until it has ACK_PACKET_THRESHOLD
+    /// ack-eliciting packets (RFC 9000 §13.2.2). If a full send buffer leaves
+    /// us with nothing else to send, the data in flight would sit unacknowledged
+    /// that long, so make up the count with a PING.
+    fn on_eliciting_sent(&mut self) {
+        let t = &mut self.timers;
+        t.eliciting_since_ack = t.eliciting_since_ack.saturating_add(1);
+        if t.eliciting_since_ack >= ACK_PACKET_THRESHOLD || t.ack_nudge_pending {
+            return;
+        }
+        let buffer_full = self
+            .streams
+            .iter()
+            .any(|s| s.active && s.can_send_data() && s.send.free_space() == 0);
+        if buffer_full && !self.ack_eliciting_pending(Application) {
+            self.timers.ack_nudge_pending = true;
+        }
     }
 
     pub(super) fn can_send_ack_eliciting(&self, sp: PacketSpace) -> bool {
@@ -165,26 +186,36 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             self.close.send_pending = false;
             return self.build_datagram(now, out, true);
         }
-        let in_flight_before = self.recovery.cc.in_flight;
         let n = self.build_datagram(now, out, false);
-        self.update_app_limited(now, self.recovery.cc.in_flight > in_flight_before);
+        self.update_app_limited(now);
         n
     }
 
     /// Classify the sender after a poll (RFC 9002 §7.8). The window counts as
-    /// used when it is full, or when data is waiting that only pacing or the
-    /// packet just sent holds back. Otherwise the sender is underusing the
-    /// window: it has nothing to send, flow control blocks it, or a local
-    /// limit does: sent-packet tracking capacity (including when the packet
-    /// just sent took the last slot) or the anti-amplification limit.
-    pub(super) fn update_app_limited(&mut self, now: Instant, sent_tracked: bool) {
+    /// used when it is full, or when data is waiting that only pacing holds
+    /// back. Otherwise the sender is underusing the window: it has nothing to
+    /// send, flow control blocks it, a local limit does (sent-packet tracking
+    /// capacity or the anti-amplification limit), or the caller stopped
+    /// polling while a packet could still go out.
+    ///
+    /// Each poll overwrites the last classification, so a caller that polls
+    /// until `None` leaves the true reason it stopped. A caller that stops
+    /// after `Some`, because it is short of CPU or its socket is full, leaves
+    /// the window underused, and must not grow it: otherwise the window grows
+    /// on every ACK while the flight stays wherever the caller holds it.
+    ///
+    /// Pacing only excuses a window the sender would otherwise have filled.
+    /// Once the window is larger than the sent-packet table can ever carry,
+    /// the table, not pacing, is what stops it, so pacing no longer counts.
+    pub(super) fn update_app_limited(&mut self, now: Instant) {
         if self.recovery.cc.available() < MAX_DATAGRAM as u64 {
             self.recovery.cc.set_app_limited(false, now);
             return;
         }
         let mut sendable = false;
         let mut paced = false;
-        if !self.amplification_blocked() {
+        let trackable = ((P - PTO_RESERVE) * MAX_DATAGRAM) as u64;
+        if self.recovery.cc.window <= trackable && !self.amplification_blocked() {
             for sp in PacketSpace::ALL {
                 if self.tx_ready(sp)
                     && self.ack_eliciting_pending(sp)
@@ -195,9 +226,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                 }
             }
         }
-        self.recovery
-            .cc
-            .set_app_limited(!(sendable && (paced || sent_tracked)), now);
+        self.recovery.cc.set_app_limited(!(sendable && paced), now);
     }
 
     pub(super) fn build_datagram(
@@ -528,6 +557,9 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                 self.recovery.pacing_credit = self.recovery.pacing_credit.saturating_sub(1);
             }
             self.timers.keepalive_pending = false;
+            if sp == Application {
+                self.on_eliciting_sent();
+            }
             self.spaces[sp.index()].last_ack_eliciting_tx = now;
             self.timers.last_ack_eliciting_tx = now;
             if self.spaces[sp.index()].probes > 0 {
@@ -577,22 +609,17 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         sp: PacketSpace,
         rec: &mut SentPacket,
     ) {
-        // Reserve every range record before committing data to the packet, so
-        // the pushes below cannot fail. Without memory, send no CRYPTO data now.
-        if rec.ranges.reserve_to(recovery::RANGES_PER_PACKET).is_err() {
-            return;
-        }
+        // The loop stops at the inline range capacity, so the pushes below
+        // cannot fail.
         while rec.ranges.len() < recovery::RANGES_PER_PACKET {
             let room = w.remaining();
             // Local minimum room before reserving CRYPTO header and data.
             if room < 8 {
                 break;
             }
-            let buf = &self.crypto_send[sp.index()];
-            let Some(c) = buf.next_chunk(
+            let Some(c) = self.crypto_send.next_chunk(
+                sp,
                 room - frame::crypto_header_len(FRAME_OFFSET_ESTIMATE, room),
-                u64::MAX,
-                u64::MAX,
             ) else {
                 break;
             };
@@ -603,8 +630,9 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                 break;
             }
             let Ok(at) = w.skip(c.len) else { break };
-            buf.copy_out(c.offset, &mut w.buf_mut()[at..at + c.len]);
-            self.crypto_send[sp.index()].on_sent(&c);
+            self.crypto_send
+                .copy_out(sp, c.offset, &mut w.buf_mut()[at..at + c.len]);
+            self.crypto_send.on_sent(sp, &c);
             let range = DataRange {
                 kind: 1,
                 fin: false,
@@ -614,7 +642,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             };
             rec.ranges
                 .push(range)
-                .expect("packet range capacity reserved");
+                .expect("packet range capacity checked");
         }
     }
 
@@ -726,13 +754,13 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                 rec.max_stream_data |= bit;
             }
         }
-        // Stream data, round-robin. Reserve every range record first so the
-        // pushes below cannot fail; without memory, send no stream data now.
-        let ranges_reserved = rec.ranges.reserve_to(recovery::RANGES_PER_PACKET).is_ok();
+        // Stream data, round-robin. The loops stop at the inline range
+        // capacity, so the pushes below cannot fail.
+        // The last slot that put data in this packet. The next packet starts
+        // after it, so every sending stream gets a turn in slot order, however
+        // many slots between them are empty.
+        let mut last_sent = None;
         for k in 0..S {
-            if !ranges_reserved {
-                break;
-            }
             if rec.ranges.len() == recovery::RANGES_PER_PACKET {
                 break;
             }
@@ -777,15 +805,21 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                 };
                 rec.ranges
                     .push(range)
-                    .expect("packet range capacity reserved");
+                    .expect("packet range capacity checked");
+                last_sent = Some(i);
                 if c.len == 0 {
                     break;
                 }
             }
         }
-        self.rr = (self.rr + 1) % S;
+        if let Some(i) = last_sent {
+            self.rr = (i + 1) % S;
+        }
         if self.timers.keepalive_pending && w.varint(frame::ty::PING).is_ok() {
             self.timers.keepalive_pending = false;
+        }
+        if self.timers.ack_nudge_pending && w.varint(frame::ty::PING).is_ok() {
+            self.timers.ack_nudge_pending = false;
         }
         if self.spaces[Application.index()].probes > 0 && w.is_empty() {
             let _ = w.varint(frame::ty::PING);

@@ -1,7 +1,8 @@
 //! Loss recovery and congestion control state (RFC 9002).
 
-use crate::collections::BoundedVec;
+use crate::collections::{BoundedVec, ConstDefault, FixedArray};
 use crate::types::Instant;
+use heapless::Vec as InlineVec;
 
 /// Timer granularity (kGranularity, RFC 9002 §6.1.2).
 pub const GRANULARITY_US: u64 = 1_000;
@@ -499,7 +500,9 @@ pub(crate) struct SentPacket {
     pub max_stream_data: u32,
     pub reset: u32,
     pub stop: u32,
-    pub ranges: BoundedVec<DataRange, RANGES_PER_PACKET, u8>,
+    /// Inline even with `alloc`: a record is built for every packet sent,
+    /// so heap-backed ranges would cost an allocation per packet.
+    pub ranges: InlineVec<DataRange, RANGES_PER_PACKET, u8>,
 }
 
 impl SentPacket {
@@ -516,9 +519,21 @@ impl SentPacket {
         max_stream_data: 0,
         reset: 0,
         stop: 0,
-        ranges: BoundedVec::new(),
+        ranges: InlineVec::new(),
     };
 }
+
+impl ConstDefault for SentPacket {
+    const DEFAULT: Self = Self::EMPTY;
+}
+
+/// One `u32` per sent-packet slot, used while processing an ACK: a stack
+/// array without `alloc`, and storage reused from [`RecoveryState`] with it,
+/// so that large `P` costs no stack.
+#[cfg(not(feature = "alloc"))]
+pub(crate) type AckScratch<const P: usize> = [u32; P];
+#[cfg(feature = "alloc")]
+pub(crate) type AckScratch<const P: usize> = FixedArray<u32, P>;
 
 /// Per-connection recovery state. Reset in place to avoid copying packet storage.
 pub(crate) struct RecoveryState<const P: usize> {
@@ -528,10 +543,13 @@ pub(crate) struct RecoveryState<const P: usize> {
     pub(crate) pacing_at: Option<Instant>,
     pub(crate) pacing_credit: u8,
     pub(crate) pto_anchor: Instant,
-    pub(crate) sent: [SentPacket; P],
+    pub(crate) sent: FixedArray<SentPacket, P>,
     pub(crate) peer_max_ack_delay_us: u64,
     pub(crate) peer_ack_delay_exponent: u64,
     pub(crate) ack_history: BoundedVec<Instant, P>,
+    /// Reused per-ACK scratch (`alloc` only; see [`AckScratch`]).
+    #[cfg(feature = "alloc")]
+    ack_scratch: FixedArray<u32, P>,
     pub(crate) ack_history_floor: Option<Instant>,
     pub(crate) first_rtt_sample_at: Option<Instant>,
     /// Send time of the earliest ack-eliciting packet in the current run of
@@ -550,14 +568,42 @@ impl<const P: usize> RecoveryState<P> {
             pacing_at: None,
             pacing_credit,
             pto_anchor: Instant(0),
-            sent: [const { SentPacket::EMPTY }; P],
+            sent: FixedArray::new(),
             peer_max_ack_delay_us: 0,
             peer_ack_delay_exponent: 0,
             ack_history: BoundedVec::new(),
+            #[cfg(feature = "alloc")]
+            ack_scratch: FixedArray::new(),
             ack_history_floor: None,
             first_rtt_sample_at: None,
             lost_run_start: None,
         }
+    }
+
+    /// Allocate the sent-packet table and ACK scratch (`alloc` only).
+    pub(crate) fn allocate(&mut self) -> Result<(), ()> {
+        self.sent.allocate()?;
+        #[cfg(feature = "alloc")]
+        self.ack_scratch.allocate()?;
+        Ok(())
+    }
+
+    /// Room for one entry per sent-packet slot, for use while processing an
+    /// ACK. Hand it back with [`put_ack_scratch`](Self::put_ack_scratch).
+    pub(crate) fn take_ack_scratch(&mut self) -> AckScratch<P> {
+        #[cfg(not(feature = "alloc"))]
+        return [0; P];
+        #[cfg(feature = "alloc")]
+        core::mem::replace(&mut self.ack_scratch, FixedArray::new())
+    }
+
+    pub(crate) fn put_ack_scratch(&mut self, scratch: AckScratch<P>) {
+        #[cfg(feature = "alloc")]
+        {
+            self.ack_scratch = scratch;
+        }
+        #[cfg(not(feature = "alloc"))]
+        let _ = scratch;
     }
 
     pub(crate) fn reset(

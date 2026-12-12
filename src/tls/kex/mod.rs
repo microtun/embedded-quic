@@ -105,6 +105,8 @@ pub(super) struct GroupInfo {
     pub client_share_len: usize,
     pub server_share_len: usize,
     pub shared_secret_len: usize,
+    /// illegal_parameter reason for a share of the wrong length.
+    pub bad_share: &'static str,
 }
 
 pub(super) const GROUPS: &[GroupInfo] = &[
@@ -114,6 +116,7 @@ pub(super) const GROUPS: &[GroupInfo] = &[
         client_share_len: P384_HYBRID_OFFER_LEN,
         server_share_len: P384_HYBRID_REPLY_LEN,
         shared_secret_len: P384_SECRET_LEN + MLKEM_SECRET_LEN,
+        bad_share: "tls: bad SECP384R1MLKEM1024 share",
     },
     #[cfg(feature = "x25519mlkem768")]
     GroupInfo {
@@ -121,6 +124,7 @@ pub(super) const GROUPS: &[GroupInfo] = &[
         client_share_len: HYBRID_CLIENT_SHARE_LEN,
         server_share_len: HYBRID_SERVER_SHARE_LEN,
         shared_secret_len: X25519_SHARE_LEN + MLKEM_SECRET_LEN,
+        bad_share: "tls: bad X25519MLKEM768 share",
     },
     #[cfg(feature = "secp256r1mlkem768")]
     GroupInfo {
@@ -128,6 +132,7 @@ pub(super) const GROUPS: &[GroupInfo] = &[
         client_share_len: P256_HYBRID_OFFER_LEN,
         server_share_len: P256_HYBRID_REPLY_LEN,
         shared_secret_len: P256_SECRET_LEN + MLKEM_SECRET_LEN,
+        bad_share: "tls: bad SECP256R1MLKEM768 share",
     },
     #[cfg(feature = "ml-kem-1024")]
     GroupInfo {
@@ -135,6 +140,7 @@ pub(super) const GROUPS: &[GroupInfo] = &[
         client_share_len: MLKEM1024_EK_LEN,
         server_share_len: MLKEM1024_CT_LEN,
         shared_secret_len: MLKEM_SECRET_LEN,
+        bad_share: "tls: bad MLKEM1024 share",
     },
     #[cfg(feature = "ml-kem-768")]
     GroupInfo {
@@ -142,6 +148,7 @@ pub(super) const GROUPS: &[GroupInfo] = &[
         client_share_len: MLKEM768_EK_LEN,
         server_share_len: MLKEM768_CT_LEN,
         shared_secret_len: MLKEM_SECRET_LEN,
+        bad_share: "tls: bad MLKEM768 share",
     },
     #[cfg(feature = "secp384r1")]
     GroupInfo {
@@ -149,6 +156,7 @@ pub(super) const GROUPS: &[GroupInfo] = &[
         client_share_len: P384_SHARE_LEN,
         server_share_len: P384_SHARE_LEN,
         shared_secret_len: P384_SECRET_LEN,
+        bad_share: "tls: bad P-384 share",
     },
     #[cfg(feature = "x25519")]
     GroupInfo {
@@ -156,6 +164,7 @@ pub(super) const GROUPS: &[GroupInfo] = &[
         client_share_len: X25519_SHARE_LEN,
         server_share_len: X25519_SHARE_LEN,
         shared_secret_len: X25519_SHARE_LEN,
+        bad_share: "tls: bad X25519 share",
     },
     #[cfg(feature = "secp256r1")]
     GroupInfo {
@@ -163,6 +172,7 @@ pub(super) const GROUPS: &[GroupInfo] = &[
         client_share_len: P256_SHARE_LEN,
         server_share_len: P256_SHARE_LEN,
         shared_secret_len: P256_SECRET_LEN,
+        bad_share: "tls: bad P-256 share",
     },
 ];
 
@@ -196,40 +206,6 @@ pub(super) const fn server_hello_budget(base: usize) -> usize {
         i += 1;
     }
     budget
-}
-
-// Shares are public values and need no zeroization. KEM groups have
-// distinct offer and reply variants even when their lengths coincide.
-#[allow(clippy::large_enum_variant)]
-pub(super) enum KeyShare {
-    #[cfg(feature = "secp384r1mlkem1024")]
-    P384HybridOffer([u8; P384_HYBRID_OFFER_LEN]),
-    #[cfg(feature = "secp384r1mlkem1024")]
-    P384HybridReply([u8; P384_HYBRID_REPLY_LEN]),
-    #[cfg(feature = "secp256r1mlkem768")]
-    P256HybridOffer([u8; P256_HYBRID_OFFER_LEN]),
-    #[cfg(feature = "secp256r1mlkem768")]
-    P256HybridReply([u8; P256_HYBRID_REPLY_LEN]),
-    /// ClientHello: ML-KEM-768 encapsulation key, then X25519 public key.
-    #[cfg(feature = "x25519mlkem768")]
-    HybridOffer([u8; HYBRID_CLIENT_SHARE_LEN]),
-    /// ServerHello: ML-KEM-768 ciphertext, then X25519 public key.
-    #[cfg(feature = "x25519mlkem768")]
-    HybridReply([u8; HYBRID_SERVER_SHARE_LEN]),
-    #[cfg(feature = "ml-kem-768")]
-    MlKem768Offer([u8; MLKEM768_EK_LEN]),
-    #[cfg(feature = "ml-kem-768")]
-    MlKem768Reply([u8; MLKEM768_CT_LEN]),
-    #[cfg(feature = "ml-kem-1024")]
-    MlKem1024Offer([u8; MLKEM1024_EK_LEN]),
-    #[cfg(feature = "ml-kem-1024")]
-    MlKem1024Reply([u8; MLKEM1024_CT_LEN]),
-    #[cfg(feature = "x25519")]
-    X25519([u8; X25519_SHARE_LEN]),
-    #[cfg(feature = "secp256r1")]
-    P256([u8; P256_SHARE_LEN]),
-    #[cfg(feature = "secp384r1")]
-    P384([u8; P384_SHARE_LEN]),
 }
 
 // Key schedule input: 32 bytes for X25519, P-256 or standalone ML-KEM,
@@ -276,256 +252,273 @@ impl Drop for SharedSecret {
     }
 }
 
-impl KeyShare {
-    pub(super) fn group(&self) -> u16 {
-        match self {
-            #[cfg(feature = "secp384r1mlkem1024")]
-            Self::P384HybridOffer(_) | Self::P384HybridReply(_) => SECP384R1MLKEM1024,
-            #[cfg(feature = "secp256r1mlkem768")]
-            Self::P256HybridOffer(_) | Self::P256HybridReply(_) => SECP256R1MLKEM768,
-            #[cfg(feature = "x25519mlkem768")]
-            Self::HybridOffer(_) | Self::HybridReply(_) => X25519MLKEM768,
-            #[cfg(feature = "ml-kem-768")]
-            Self::MlKem768Offer(_) | Self::MlKem768Reply(_) => MLKEM768,
-            #[cfg(feature = "ml-kem-1024")]
-            Self::MlKem1024Offer(_) | Self::MlKem1024Reply(_) => MLKEM1024,
-            #[cfg(feature = "x25519")]
-            Self::X25519(_) => X25519,
-            #[cfg(feature = "secp256r1")]
-            Self::P256(_) => SECP256R1,
-            #[cfg(feature = "secp384r1")]
-            Self::P384(_) => SECP384R1,
+/// Length of `group`'s share in a ClientHello (`from_client`) or ServerHello.
+pub(super) fn share_len(group: u16, from_client: bool) -> Option<usize> {
+    let g = GROUPS.get(group_index(group)?)?;
+    Some(if from_client {
+        g.client_share_len
+    } else {
+        g.server_share_len
+    })
+}
+
+/// The longest share of any enabled group, in either direction.
+#[cfg(test)]
+const MAX_SHARE_LEN: usize = {
+    let mut len = 0;
+    let mut i = 0;
+    while i < GROUPS.len() {
+        if GROUPS[i].client_share_len > len {
+            len = GROUPS[i].client_share_len;
         }
+        if GROUPS[i].server_share_len > len {
+            len = GROUPS[i].server_share_len;
+        }
+        i += 1;
+    }
+    len
+};
+
+/// View a slice whose length was already checked as a fixed-size array.
+fn array<const N: usize>(bytes: &[u8]) -> &[u8; N] {
+    bytes.try_into().expect("share length checked")
+}
+
+#[cfg(mlkem)]
+fn array_mut<const N: usize>(bytes: &mut [u8]) -> &mut [u8; N] {
+    bytes.try_into().expect("share length checked")
+}
+
+/// A peer's key share, borrowed from the handshake message that carries it
+/// rather than copied: a post-quantum share is over a kilobyte. Shares are
+/// public values and need no zeroization. KEM groups have distinct offer
+/// (ClientHello) and reply (ServerHello) layouts even when their lengths
+/// coincide, so the share remembers which one it is.
+#[derive(Clone, Copy)]
+pub(super) struct KeyShare<'a> {
+    group: u16,
+    // Classical groups use one layout in both directions.
+    #[cfg_attr(not(mlkem), allow(dead_code))]
+    from_client: bool,
+    bytes: &'a [u8],
+}
+
+impl<'a> KeyShare<'a> {
+    pub(super) fn group(&self) -> u16 {
+        self.group
     }
 
     /// Parse a peer's share. `from_client` selects the KEM share layout.
     pub(super) fn parse(
         group: u16,
-        bytes: &[u8],
+        bytes: &'a [u8],
         from_client: bool,
     ) -> Result<Self, TransportError> {
-        #[cfg(not(mlkem))]
-        let _ = from_client;
-        match group {
-            #[cfg(feature = "secp256r1mlkem768")]
-            SECP256R1MLKEM768 if from_client => bytes
-                .try_into()
-                .map(Self::P256HybridOffer)
-                .map_err(|_| illegal("tls: bad SECP256R1MLKEM768 share")),
-            #[cfg(feature = "secp256r1mlkem768")]
-            SECP256R1MLKEM768 => bytes
-                .try_into()
-                .map(Self::P256HybridReply)
-                .map_err(|_| illegal("tls: bad SECP256R1MLKEM768 share")),
-            #[cfg(feature = "secp384r1mlkem1024")]
-            SECP384R1MLKEM1024 if from_client => bytes
-                .try_into()
-                .map(Self::P384HybridOffer)
-                .map_err(|_| illegal("tls: bad SECP384R1MLKEM1024 share")),
-            #[cfg(feature = "secp384r1mlkem1024")]
-            SECP384R1MLKEM1024 => bytes
-                .try_into()
-                .map(Self::P384HybridReply)
-                .map_err(|_| illegal("tls: bad SECP384R1MLKEM1024 share")),
-            // RFC 10024 §4.2: a wrong length is illegal_parameter.
-            #[cfg(feature = "x25519mlkem768")]
-            X25519MLKEM768 if from_client => bytes
-                .try_into()
-                .map(Self::HybridOffer)
-                .map_err(|_| illegal("tls: bad X25519MLKEM768 share")),
-            #[cfg(feature = "x25519mlkem768")]
-            X25519MLKEM768 => bytes
-                .try_into()
-                .map(Self::HybridReply)
-                .map_err(|_| illegal("tls: bad X25519MLKEM768 share")),
-            #[cfg(feature = "ml-kem-768")]
-            MLKEM768 if from_client => bytes
-                .try_into()
-                .map(Self::MlKem768Offer)
-                .map_err(|_| illegal("tls: bad MLKEM768 share")),
-            #[cfg(feature = "ml-kem-768")]
-            MLKEM768 => bytes
-                .try_into()
-                .map(Self::MlKem768Reply)
-                .map_err(|_| illegal("tls: bad MLKEM768 share")),
-            #[cfg(feature = "ml-kem-1024")]
-            MLKEM1024 if from_client => bytes
-                .try_into()
-                .map(Self::MlKem1024Offer)
-                .map_err(|_| illegal("tls: bad MLKEM1024 share")),
-            #[cfg(feature = "ml-kem-1024")]
-            MLKEM1024 => bytes
-                .try_into()
-                .map(Self::MlKem1024Reply)
-                .map_err(|_| illegal("tls: bad MLKEM1024 share")),
-            #[cfg(feature = "x25519")]
-            X25519 => bytes
-                .try_into()
-                .map(Self::X25519)
-                .map_err(|_| illegal("tls: bad X25519 share")),
-            #[cfg(feature = "secp256r1")]
-            SECP256R1 => bytes
-                .try_into()
-                .map(Self::P256)
-                .map_err(|_| illegal("tls: bad P-256 share")),
-            #[cfg(feature = "secp384r1")]
-            SECP384R1 => bytes
-                .try_into()
-                .map(Self::P384)
-                .map_err(|_| illegal("tls: bad P-384 share")),
-            _ => Err(illegal("tls: unoffered group")),
+        let info = group_index(group)
+            .map(|i| GROUPS[i])
+            .ok_or(illegal("tls: unoffered group"))?;
+        // RFC 10024 §4.2: a wrong length is illegal_parameter.
+        if Some(bytes.len()) != share_len(group, from_client) {
+            return Err(illegal(info.bad_share));
         }
+        Ok(Self {
+            group,
+            from_client,
+            bytes,
+        })
     }
 
-    /// Client: our public share for `group`, derived from the ephemeral seed.
-    pub(super) fn client_offer(group: u16, seed: &[u8; 32]) -> Result<Self, TransportError> {
+    /// Write a KeyShareEntry for `group` with `len` zeroed bytes for the
+    /// share, and return where those bytes start in `w`'s buffer. The caller
+    /// fills them with [`client_offer_into`](Self::client_offer_into) or
+    /// [`server_agree_into`](Self::server_agree_into) once the message is
+    /// complete, so the share is generated in place rather than copied in.
+    pub(super) fn write_entry(
+        w: &mut Writer<'_>,
+        group: u16,
+        len: usize,
+    ) -> Result<usize, BufferFull> {
+        w.u16(group)?;
+        let mut at = 0;
+        w.vec16(|w| {
+            at = w.skip(len)?;
+            Ok(())
+        })?;
+        Ok(at)
+    }
+
+    /// Client: write our public share for `group`, derived from the
+    /// ephemeral seed, into `out`, which must hold exactly that share.
+    pub(super) fn client_offer_into(
+        group: u16,
+        seed: &[u8; 32],
+        out: &mut [u8],
+    ) -> Result<(), TransportError> {
+        if Some(out.len()) != share_len(group, true) {
+            return Err(TransportError::internal("tls: unknown local group"));
+        }
         match group {
             #[cfg(feature = "secp384r1mlkem1024")]
-            SECP384R1MLKEM1024 => hybrid_p384::offer(seed).map(Self::P384HybridOffer),
+            SECP384R1MLKEM1024 => hybrid_p384::offer(seed, array_mut(out))?,
             #[cfg(feature = "secp256r1mlkem768")]
-            SECP256R1MLKEM768 => hybrid_p256::offer(seed).map(Self::P256HybridOffer),
+            SECP256R1MLKEM768 => hybrid_p256::offer(seed, array_mut(out))?,
             #[cfg(feature = "x25519mlkem768")]
-            X25519MLKEM768 => Ok(Self::HybridOffer(x25519_hybrid::offer(seed))),
+            X25519MLKEM768 => x25519_hybrid::offer(seed, array_mut(out)),
             #[cfg(feature = "ml-kem-768")]
-            MLKEM768 => Ok(Self::MlKem768Offer(standalone768::offer(seed))),
+            MLKEM768 => standalone768::offer(seed, array_mut(out)),
             #[cfg(feature = "ml-kem-1024")]
-            MLKEM1024 => Ok(Self::MlKem1024Offer(standalone1024::offer(seed))),
+            MLKEM1024 => standalone1024::offer(seed, array_mut(out)),
             #[cfg(feature = "x25519")]
-            X25519 => Ok(Self::X25519(x25519_base(&x25519_scalar(seed)))),
+            X25519 => out.copy_from_slice(&x25519_base(&x25519_scalar(seed))),
             #[cfg(feature = "secp256r1")]
-            SECP256R1 => p256_public(seed).map(Self::P256),
+            SECP256R1 => out.copy_from_slice(&p256_public(seed)?),
             #[cfg(feature = "secp384r1")]
-            SECP384R1 => p384_public(seed).map(Self::P384),
-            _ => Err(TransportError::internal("tls: unknown local group")),
+            SECP384R1 => out.copy_from_slice(&p384_public(seed)?),
+            _ => return Err(TransportError::internal("tls: unknown local group")),
         }
+        Ok(())
     }
 
     /// Client: combine the server's share with our ephemeral seed.
-    pub(super) fn client_agree(
-        server_share: &Self,
-        seed: &[u8; 32],
-    ) -> Result<SharedSecret, TransportError> {
+    pub(super) fn client_agree(&self, seed: &[u8; 32]) -> Result<SharedSecret, TransportError> {
         let mut shared = SharedSecret::EMPTY;
-        match server_share {
+        let reply = self.bytes;
+        match self.group {
             #[cfg(feature = "secp384r1mlkem1024")]
-            Self::P384HybridReply(reply) => hybrid_p384::client_agree(seed, reply, &mut shared)?,
-            #[cfg(feature = "secp384r1mlkem1024")]
-            Self::P384HybridOffer(_) => return Err(TransportError::internal("tls: hybrid layout")),
+            SECP384R1MLKEM1024 if !self.from_client => {
+                hybrid_p384::client_agree(seed, array(reply), &mut shared)?
+            }
             #[cfg(feature = "secp256r1mlkem768")]
-            Self::P256HybridReply(reply) => hybrid_p256::client_agree(seed, reply, &mut shared)?,
-            #[cfg(feature = "secp256r1mlkem768")]
-            Self::P256HybridOffer(_) => return Err(TransportError::internal("tls: hybrid layout")),
+            SECP256R1MLKEM768 if !self.from_client => {
+                hybrid_p256::client_agree(seed, array(reply), &mut shared)?
+            }
             #[cfg(feature = "x25519mlkem768")]
-            Self::HybridReply(reply) => x25519_hybrid::client_agree(seed, reply, &mut shared)?,
-            #[cfg(feature = "x25519mlkem768")]
-            Self::HybridOffer(_) => return Err(TransportError::internal("tls: hybrid layout")),
+            X25519MLKEM768 if !self.from_client => {
+                x25519_hybrid::client_agree(seed, array(reply), &mut shared)?
+            }
             #[cfg(feature = "ml-kem-768")]
-            Self::MlKem768Reply(reply) => standalone768::client_agree(seed, reply, &mut shared),
-            #[cfg(feature = "ml-kem-768")]
-            Self::MlKem768Offer(_) => return Err(TransportError::internal("tls: ML-KEM layout")),
+            MLKEM768 if !self.from_client => {
+                standalone768::client_agree(seed, array(reply), &mut shared)
+            }
             #[cfg(feature = "ml-kem-1024")]
-            Self::MlKem1024Reply(reply) => standalone1024::client_agree(seed, reply, &mut shared),
-            #[cfg(feature = "ml-kem-1024")]
-            Self::MlKem1024Offer(_) => return Err(TransportError::internal("tls: ML-KEM layout")),
+            MLKEM1024 if !self.from_client => {
+                standalone1024::client_agree(seed, array(reply), &mut shared)
+            }
             #[cfg(feature = "x25519")]
-            Self::X25519(peer) => shared.push(&mut x25519_shared(&x25519_scalar(seed), peer)?),
+            X25519 => shared.push(&mut x25519_shared(&x25519_scalar(seed), array(reply))?),
             #[cfg(feature = "secp256r1")]
-            Self::P256(peer) => shared.push(&mut p256_shared(seed, peer)?),
+            SECP256R1 => shared.push(&mut p256_shared(seed, array(reply))?),
             #[cfg(feature = "secp384r1")]
-            Self::P384(peer) => p384_agree(&p384_scalar(seed)?, peer, &mut shared)?,
+            SECP384R1 => p384_agree(&p384_scalar(seed)?, array(reply), &mut shared)?,
+            _ => return Err(TransportError::internal("tls: key share layout")),
         }
         Ok(shared)
     }
 
-    /// Server: our reply share and the shared secret for the client's share.
-    pub(super) fn server_agree(
-        client_share: &Self,
+    /// Server: write our reply share into `out`, which must hold exactly
+    /// that share, and return the shared secret for the client's share.
+    /// For a KEM group the reply (a ciphertext) and the secret come from one
+    /// encapsulation.
+    pub(super) fn server_agree_into(
+        &self,
         seed: &[u8; 32],
-    ) -> Result<(Self, SharedSecret), TransportError> {
+        out: &mut [u8],
+    ) -> Result<SharedSecret, TransportError> {
+        if Some(out.len()) != share_len(self.group, false) {
+            return Err(TransportError::internal("tls: key share layout"));
+        }
         let mut shared = SharedSecret::EMPTY;
-        let reply = match client_share {
+        let offer = self.bytes;
+        match self.group {
             #[cfg(feature = "secp384r1mlkem1024")]
-            Self::P384HybridOffer(offer) => {
-                Self::P384HybridReply(hybrid_p384::server_agree(seed, offer, &mut shared)?)
-            }
-            #[cfg(feature = "secp384r1mlkem1024")]
-            Self::P384HybridReply(_) => return Err(TransportError::internal("tls: hybrid layout")),
-            #[cfg(feature = "secp256r1mlkem768")]
-            Self::P256HybridOffer(offer) => {
-                Self::P256HybridReply(hybrid_p256::server_agree(seed, offer, &mut shared)?)
+            SECP384R1MLKEM1024 if self.from_client => {
+                hybrid_p384::server_agree(seed, array(offer), &mut shared, array_mut(out))?
             }
             #[cfg(feature = "secp256r1mlkem768")]
-            Self::P256HybridReply(_) => return Err(TransportError::internal("tls: hybrid layout")),
-            #[cfg(feature = "x25519mlkem768")]
-            Self::HybridOffer(offer) => {
-                Self::HybridReply(x25519_hybrid::server_agree(seed, offer, &mut shared)?)
+            SECP256R1MLKEM768 if self.from_client => {
+                hybrid_p256::server_agree(seed, array(offer), &mut shared, array_mut(out))?
             }
             #[cfg(feature = "x25519mlkem768")]
-            Self::HybridReply(_) => return Err(TransportError::internal("tls: hybrid layout")),
-            #[cfg(feature = "ml-kem-768")]
-            Self::MlKem768Offer(offer) => {
-                Self::MlKem768Reply(standalone768::server_agree(seed, offer, &mut shared)?)
+            X25519MLKEM768 if self.from_client => {
+                x25519_hybrid::server_agree(seed, array(offer), &mut shared, array_mut(out))?
             }
             #[cfg(feature = "ml-kem-768")]
-            Self::MlKem768Reply(_) => return Err(TransportError::internal("tls: ML-KEM layout")),
-            #[cfg(feature = "ml-kem-1024")]
-            Self::MlKem1024Offer(offer) => {
-                Self::MlKem1024Reply(standalone1024::server_agree(seed, offer, &mut shared)?)
+            MLKEM768 if self.from_client => {
+                standalone768::server_agree(seed, array(offer), &mut shared, array_mut(out))?
             }
             #[cfg(feature = "ml-kem-1024")]
-            Self::MlKem1024Reply(_) => return Err(TransportError::internal("tls: ML-KEM layout")),
+            MLKEM1024 if self.from_client => {
+                standalone1024::server_agree(seed, array(offer), &mut shared, array_mut(out))?
+            }
             #[cfg(feature = "x25519")]
-            Self::X25519(peer) => {
+            X25519 => {
                 let scalar = x25519_scalar(seed);
-                shared.push(&mut x25519_shared(&scalar, peer)?);
-                Self::X25519(x25519_base(&scalar))
+                shared.push(&mut x25519_shared(&scalar, array(offer))?);
+                out.copy_from_slice(&x25519_base(&scalar));
             }
             #[cfg(feature = "secp256r1")]
-            Self::P256(peer) => {
-                shared.push(&mut p256_shared(seed, peer)?);
-                Self::P256(p256_public(seed)?)
+            SECP256R1 => {
+                shared.push(&mut p256_shared(seed, array(offer))?);
+                out.copy_from_slice(&p256_public(seed)?);
             }
             #[cfg(feature = "secp384r1")]
-            Self::P384(peer) => {
+            SECP384R1 => {
                 let sk = p384_scalar(seed)?;
-                p384_agree(&sk, peer, &mut shared)?;
-                Self::P384(p384_point(&sk))
+                p384_agree(&sk, array(offer), &mut shared)?;
+                out.copy_from_slice(&p384_point(&sk));
             }
-        };
-        Ok((reply, shared))
+            _ => return Err(TransportError::internal("tls: key share layout")),
+        }
+        Ok(shared)
+    }
+}
+
+/// An owned key share, so tests can build, inspect and re-encode shares
+/// without a surrounding handshake message.
+#[cfg(test)]
+pub(super) struct OwnedShare {
+    group: u16,
+    bytes: heapless::Vec<u8, MAX_SHARE_LEN>,
+}
+
+#[cfg(test)]
+impl OwnedShare {
+    fn zeroed(group: u16, from_client: bool) -> Result<Self, TransportError> {
+        let len = share_len(group, from_client)
+            .ok_or(TransportError::internal("tls: unknown local group"))?;
+        let mut bytes = heapless::Vec::new();
+        bytes.resize(len, 0).expect("longest share fits");
+        Ok(Self { group, bytes })
+    }
+
+    #[cfg_attr(not(feature = "x25519mlkem768"), allow(dead_code))]
+    pub(super) fn as_slice(&self) -> &[u8] {
+        &self.bytes
     }
 
     pub(super) fn write(&self, w: &mut Writer<'_>) -> Result<(), BufferFull> {
-        let bytes: &[u8] = match self {
-            #[cfg(feature = "secp384r1mlkem1024")]
-            Self::P384HybridOffer(k) => k,
-            #[cfg(feature = "secp384r1mlkem1024")]
-            Self::P384HybridReply(k) => k,
-            #[cfg(feature = "secp256r1mlkem768")]
-            Self::P256HybridOffer(k) => k,
-            #[cfg(feature = "secp256r1mlkem768")]
-            Self::P256HybridReply(k) => k,
-            #[cfg(feature = "x25519mlkem768")]
-            Self::HybridOffer(k) => k,
-            #[cfg(feature = "x25519mlkem768")]
-            Self::HybridReply(k) => k,
-            #[cfg(feature = "ml-kem-768")]
-            Self::MlKem768Offer(k) => k,
-            #[cfg(feature = "ml-kem-768")]
-            Self::MlKem768Reply(k) => k,
-            #[cfg(feature = "ml-kem-1024")]
-            Self::MlKem1024Offer(k) => k,
-            #[cfg(feature = "ml-kem-1024")]
-            Self::MlKem1024Reply(k) => k,
-            #[cfg(feature = "x25519")]
-            Self::X25519(k) => k,
-            #[cfg(feature = "secp256r1")]
-            Self::P256(k) => k,
-            #[cfg(feature = "secp384r1")]
-            Self::P384(k) => k,
-        };
-        w.u16(self.group())?;
-        w.vec16(|w| w.bytes(bytes))
+        w.u16(self.group)?;
+        w.vec16(|w| w.bytes(&self.bytes))
+    }
+}
+
+#[cfg(test)]
+impl KeyShare<'_> {
+    /// Client: our public share for `group`, as an owned value.
+    pub(super) fn client_offer(group: u16, seed: &[u8; 32]) -> Result<OwnedShare, TransportError> {
+        let mut share = OwnedShare::zeroed(group, true)?;
+        Self::client_offer_into(group, seed, &mut share.bytes)?;
+        Ok(share)
+    }
+
+    /// Server: our reply share, as an owned value, and the shared secret.
+    pub(super) fn server_agree(
+        &self,
+        seed: &[u8; 32],
+    ) -> Result<(OwnedShare, SharedSecret), TransportError> {
+        let mut reply = OwnedShare::zeroed(self.group, false)?;
+        let shared = self.server_agree_into(seed, &mut reply.bytes)?;
+        Ok((reply, shared))
     }
 }
 
@@ -533,5 +526,7 @@ impl KeyShare {
 pub(super) fn test_p384_hybrid_offer(
     seed: &[u8; 32],
 ) -> Result<[u8; P384_HYBRID_OFFER_LEN], TransportError> {
-    hybrid_p384::offer(seed)
+    let mut out = [0; P384_HYBRID_OFFER_LEN];
+    hybrid_p384::offer(seed, &mut out)?;
+    Ok(out)
 }

@@ -654,7 +654,7 @@ fn rejects_removed_mlkem512_group() {
 
 #[test]
 fn standalone_mlkem_key_shares() {
-    fn encode(share: &KeyShare, buf: &mut [u8]) -> usize {
+    fn encode(share: &OwnedShare, buf: &mut [u8]) -> usize {
         let mut w = Writer::new(buf);
         share.write(&mut w).unwrap();
         w.len()

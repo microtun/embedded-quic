@@ -29,22 +29,6 @@ impl<T, const N: usize, L: LenType> BoundedVec<T, N, L> {
         }
     }
 
-    /// Ensure room for `total` elements, so growth up to that length cannot
-    /// fail afterwards. Fails if `total > N` or the allocator is exhausted.
-    pub(crate) fn reserve_to(&mut self, total: usize) -> Result<(), ()> {
-        if total > N {
-            return Err(());
-        }
-        #[cfg(feature = "alloc")]
-        {
-            let additional = total.saturating_sub(self.len());
-            if !self.try_grow(additional) {
-                return Err(());
-            }
-        }
-        Ok(())
-    }
-
     /// Make room for `additional` more elements (the caller has checked that
     /// the result stays within `N`). Grows geometrically but never past `N`,
     /// so heap use is bounded by the logical capacity.
@@ -129,22 +113,6 @@ impl<T: Clone, const N: usize, L: LenType> BoundedVec<T, N, L> {
             Ok(())
         }
     }
-
-    pub(crate) fn resize(&mut self, len: usize, value: T) -> Result<(), ()> {
-        if len > N {
-            return Err(());
-        }
-        #[cfg(not(feature = "alloc"))]
-        return self.inner.resize(len, value).map_err(|_| ());
-        #[cfg(feature = "alloc")]
-        {
-            if !self.try_grow(len.saturating_sub(self.len())) {
-                return Err(());
-            }
-            self.inner.resize(len, value);
-            Ok(())
-        }
-    }
 }
 
 impl<T, const N: usize, L: LenType> Deref for BoundedVec<T, N, L> {
@@ -170,28 +138,14 @@ mod tests {
         let mut v = BoundedVec::<u8, 3, u8>::new();
         v.extend_from_slice(&[1, 2]).unwrap();
         assert!(v.extend_from_slice(&[3, 4]).is_err());
-        assert!(v.resize(4, 0).is_err());
         v.push(3).unwrap();
         assert_eq!(v.push(4), Err(4));
         assert_eq!(&*v, &[1, 2, 3]);
         v.truncate(1);
-        v.resize(3, 9).unwrap();
+        v.extend_from_slice(&[9, 9]).unwrap();
         assert_eq!(&*v, &[1, 9, 9]);
         v.clear();
         assert!(v.is_empty());
-    }
-
-    #[test]
-    fn reserve_to_is_bounded_by_logical_capacity() {
-        let mut v = BoundedVec::<u16, 5, u8>::new();
-        assert!(v.reserve_to(6).is_err());
-        v.reserve_to(5).unwrap();
-        #[cfg(feature = "alloc")]
-        assert!(v.inner.capacity() >= 5);
-        for i in 0..5 {
-            v.push(i).unwrap();
-        }
-        assert_eq!(v.push(5), Err(5));
     }
 
     #[cfg(feature = "alloc")]
@@ -205,7 +159,7 @@ mod tests {
         let mut w = BoundedVec::<u8, 1000>::new();
         w.extend_from_slice(&[1; 3]).unwrap();
         w.insert(0, 0).unwrap();
-        w.resize(10, 2).unwrap();
+        w.extend_from_slice(&[2; 6]).unwrap();
         assert!(w.inner.capacity() < 1000);
         assert_eq!(&w[..5], &[0, 1, 1, 1, 2]);
     }

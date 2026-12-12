@@ -3,7 +3,7 @@
 use super::*;
 
 #[allow(clippy::large_enum_variant)]
-pub(super) enum ClientHelloAction<'a> {
+pub(super) enum ClientHelloAction<'a, 'm> {
     Retry {
         suite: CipherSuite,
         group: u16,
@@ -11,7 +11,8 @@ pub(super) enum ClientHelloAction<'a> {
     },
     Accept {
         suite: CipherSuite,
-        share: KeyShare,
+        /// Borrowed from the ClientHello `'m`.
+        share: KeyShare<'m>,
         alpn: &'a [u8],
         transport_params: TransportParams,
         want_client_auth: bool,
@@ -56,14 +57,9 @@ impl Tls {
         };
         self.record_handshake(msg);
 
-        // For X25519MLKEM768 the reply share (a ciphertext) and the shared
-        // secret come from one encapsulation, so agree before replying.
-        let agreed = KeyShare::server_agree(&peer_share, &self.ecdhe);
-        self.ecdhe.zeroize();
-        let (reply, shared) = agreed?;
         // ServerHello goes out at Initial level. Recording it completes the
         // transcript needed to derive keys for the rest of the server flight.
-        self.write_server_hello(&reply, sink)?;
+        let shared = self.write_server_hello(&peer_share, sink)?;
         self.derive_handshake(&shared);
         self.write_encrypted_extensions(alpn, want_client_auth, local_tp, sink)?;
         if want_client_auth {
@@ -124,11 +120,11 @@ impl Tls {
     }
 
     /// RFC 8446 §§4.1.2, 4.1.4 and 4.2.8 govern the offer and retry checks.
-    pub(super) fn negotiate_client_hello<'a>(
+    pub(super) fn negotiate_client_hello<'a, 'm>(
         &self,
         cfg: &Config<'a>,
-        body: &[u8],
-    ) -> Result<ClientHelloAction<'a>, TransportError> {
+        body: &'m [u8],
+    ) -> Result<ClientHelloAction<'a, 'm>, TransportError> {
         let mut r = Reader::new(body);
         if r.u16().map_err(dec)? != LEGACY_HELLO_VERSION {
             return Err(illegal("tls: bad legacy_version"));
@@ -369,14 +365,24 @@ impl Tls {
         })
     }
 
+    /// Agree on a secret with the client's share and send a ServerHello
+    /// carrying our reply share. For a KEM group the reply (a ciphertext)
+    /// and the secret come from one encapsulation, written straight into the
+    /// message rather than copied in.
     fn write_server_hello(
         &mut self,
-        public: &KeyShare,
+        peer: &KeyShare<'_>,
         sink: &mut dyn HandshakeSink,
-    ) -> Result<(), TransportError> {
+    ) -> Result<SharedSecret, TransportError> {
+        let group = peer.group();
+        let Some(share_len) = share_len(group, false) else {
+            self.ecdhe.zeroize();
+            return Err(TransportError::internal("tls: key share layout"));
+        };
         let mut buf = [0u8; SERVER_HELLO_BUF];
+        let mut share_at = 0;
         let mut w = Writer::new(&mut buf);
-        (|| -> Result<(), BufferFull> {
+        let built = (|| -> Result<(), BufferFull> {
             w.u8(hs::SERVER_HELLO)?;
             w.vec24(|w| {
                 w.u16(LEGACY_HELLO_VERSION)?;
@@ -388,13 +394,21 @@ impl Tls {
                     w.u16(ext::SUPPORTED_VERSIONS)?;
                     w.vec16(|w| w.u16(TLS13))?;
                     w.u16(ext::KEY_SHARE)?;
-                    w.vec16(|w| public.write(w))
+                    w.vec16(|w| {
+                        share_at = KeyShare::write_entry(w, group, share_len)?;
+                        Ok(())
+                    })
                 })
             })
-        })()
-        .map_err(full)?;
+        })();
         let n = w.len();
-        self.emit(sink, Level::Initial, &buf[..n])
+        let agreed = built.map_err(full).and_then(|()| {
+            peer.server_agree_into(&self.ecdhe, &mut buf[share_at..share_at + share_len])
+        });
+        self.ecdhe.zeroize();
+        let shared = agreed?;
+        self.emit(sink, Level::Initial, &buf[..n])?;
+        Ok(shared)
     }
 
     fn write_encrypted_extensions(

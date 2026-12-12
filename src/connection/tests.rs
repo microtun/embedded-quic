@@ -15,6 +15,8 @@ fn established_with<const P: usize>() -> Connection<'static, 1, 64, P> {
 
 fn established_full<const P: usize, const D: usize>() -> Connection<'static, 1, 64, P, D> {
     let mut c = Connection::new();
+    // `connect` and `accept` would allocate these.
+    c.allocate_buffers().unwrap();
     c.cfg = Some(&CFG);
     c.state = State::Established;
     c.handshake.address_validated = true;
@@ -117,16 +119,16 @@ fn excess_crypto_at_level_transition_is_protocol_violation() {
     client
         .connect(&client_cfg, Instant(0), |b| b.fill(7))
         .unwrap();
-    let n = client.crypto_send[Initial.index()].written() as usize;
-    let mut flight = [0u8; CRYPTO_SEND + 1];
-    client.crypto_send[Initial.index()].copy_out(0, &mut flight[..n]);
+    let n = client.crypto_send.written(Initial) as usize;
+    let mut flight = [0u8; INITIAL_CRYPTO_SEND + 1];
+    client.crypto_send.copy_out(Initial, 0, &mut flight[..n]);
 
     let identity = crate::auth::test_identity(9);
     let mut server_cfg = Config::new(&ALPN);
     crate::auth::test_serve(&mut server_cfg, &identity);
     let mut server = Connection::<1, 64>::new();
     server.reinit(&server_cfg, false, Instant(0)).unwrap();
-    server.encode_local_tp().unwrap();
+    server.encode_local_tp();
     server.tls.start_server([8; 32], [9; 32]);
     // The extra byte can be contiguous or separated by a gap; either
     // must be rejected when the Initial CRYPTO level is closed.
@@ -558,6 +560,7 @@ fn retirement_queue_rejects_new_entries_at_capacity() {
 #[test]
 fn stream_frames_respect_packet_range_capacity() {
     let mut c = Connection::<4, 64, 48>::new();
+    c.allocate_buffers().unwrap();
     c.flow.peer_max = 64;
     for (i, stream) in c.streams.iter_mut().enumerate() {
         stream.init((i * 4) as u64, true, true, 64);
@@ -783,6 +786,21 @@ fn cwnd_blocked_sender_grows_window() {
     assert!(c.recovery.cc.window > window);
 }
 
+/// Pacing doesn't excuse a window too large for the sent-packet table to
+/// fill: the table, not pacing, would stop the sender first.
+#[test]
+fn pacing_blocked_sender_with_untrackable_window_is_app_limited() {
+    let mut c = established();
+    let mut out = [0; MAX_DATAGRAM];
+    c.recovery.cc.set_app_limited(false, Instant(0));
+    c.timers.keepalive_pending = true;
+    c.recovery.pacing_credit = 0;
+    c.recovery.pacing_at = Some(Instant(5000));
+    c.recovery.cc.window = ((48 - PTO_RESERVE) * MAX_DATAGRAM) as u64 + 1;
+    assert!(c.poll_transmit(Instant(1000), &mut out).is_none());
+    assert!(c.recovery.cc.app_limited());
+}
+
 #[test]
 fn pacing_blocked_sender_is_not_app_limited() {
     let mut c = established();
@@ -974,8 +992,11 @@ fn max_size_datagram_fits_worst_case_header_and_waits_out_an_ack() {
 
 #[test]
 fn datagram_queues_cost_exactly_their_capacity() {
+    // Inline without `alloc`. With it they are allocated on the heap when the
+    // connection starts, and the connection value does not grow at all.
+    let inline = if cfg!(feature = "alloc") { 0 } else { 2 * 4096 };
     assert_eq!(
-        core::mem::size_of::<Connection<'static, 1, 64, 48, 0>>() + 2 * 4096,
+        core::mem::size_of::<Connection<'static, 1, 64, 48, 0>>() + inline,
         core::mem::size_of::<Connection<'static, 1, 64, 48, 4096>>()
     );
 }
@@ -1228,12 +1249,20 @@ mod congestion_regressions {
             track(&mut c, pn, 1000);
         }
         c.timers.keepalive_pending = true;
-        c.update_app_limited(Instant(1000), true);
+        c.update_app_limited(Instant(1000));
         assert!(c.recovery.cc.app_limited());
-        // With a slot free the same poll means the window is in use.
+        // With a slot free and pacing open, a caller that stops here has left
+        // the window underused.
         c.recovery.sent[0] = SentPacket::EMPTY;
         c.recovery.cc.remove(MSS);
-        c.update_app_limited(Instant(1000), true);
+        c.update_app_limited(Instant(1000));
+        assert!(c.recovery.cc.app_limited());
+        // Only pacing holds the waiting data back, and the table could fill
+        // the window: the window is in use.
+        c.recovery.cc.window = ((48 - PTO_RESERVE) * MAX_DATAGRAM) as u64;
+        c.recovery.pacing_credit = 0;
+        c.recovery.pacing_at = Some(Instant(5000));
+        c.update_app_limited(Instant(1000));
         assert!(!c.recovery.cc.app_limited());
     }
 
@@ -1245,7 +1274,7 @@ mod congestion_regressions {
         c.handshake.address_validated = false;
         c.path.bytes_rx = 0;
         c.timers.keepalive_pending = true;
-        c.update_app_limited(Instant(1000), true);
+        c.update_app_limited(Instant(1000));
         assert!(c.recovery.cc.app_limited());
     }
 
@@ -1354,4 +1383,94 @@ mod congestion_regressions {
             assert!(a > reduced && a.abs_diff(b) < MSS, "{algo:?}: {a} vs {b}");
         }
     }
+}
+
+#[test]
+fn crypto_send_buffers_are_sized_per_level() {
+    assert_eq!(
+        INITIAL_CRYPTO_SEND,
+        crate::tls::CLIENT_HELLO_BUF
+            .max(crate::tls::HELLO_RETRY_BUF + crate::tls::SERVER_HELLO_BUF)
+    );
+    assert_eq!(HANDSHAKE_CRYPTO_SEND, crate::tls::AUTH_FLIGHT_BUF);
+    let mut c = Connection::<1, 64>::new();
+    c.allocate_buffers().unwrap();
+    assert_eq!(c.crypto_send.initial.capacity(), INITIAL_CRYPTO_SEND);
+    assert_eq!(c.crypto_send.handshake.capacity(), HANDSHAKE_CRYPTO_SEND);
+    // Nothing is sent as 1-RTT CRYPTO data.
+    assert_eq!(c.crypto_send.write(Application, &[1]), 0);
+    assert!(!c.crypto_send.has_pending(Application));
+}
+
+#[test]
+fn confirmed_handshake_releases_crypto_buffers() {
+    let identity = crate::auth::test_identity(5);
+    let mut server_cfg = Config::new(&ALPN);
+    crate::auth::test_serve(&mut server_cfg, &identity);
+    let mut client_cfg = Config::new(&ALPN);
+    crate::auth::test_trust(&mut client_cfg, &identity);
+    let mut client = Connection::<1, 64>::new();
+    let mut server = Connection::<1, 64>::new();
+    let mut now = Instant::from_millis(1);
+    client.connect(&client_cfg, now, test_rng(1)).unwrap();
+    let mut buf = [0u8; MAX_DATAGRAM];
+    let mut accepted = false;
+    for _ in 0..100 {
+        while let Some(n) = client.poll_transmit(now, &mut buf) {
+            if accepted {
+                server.handle_datagram(now, &mut buf[..n]);
+            } else {
+                server
+                    .accept(&server_cfg, now, &mut buf[..n], None, test_rng(2))
+                    .unwrap();
+                accepted = true;
+            }
+        }
+        while let Some(n) = server.poll_transmit(now, &mut buf) {
+            client.handle_datagram(now, &mut buf[..n]);
+        }
+        if client.handshake.confirmed && server.handshake.confirmed {
+            break;
+        }
+        now = now.add_us(1000);
+        client.handle_timeout(now);
+        server.handle_timeout(now);
+    }
+    assert!(client.handshake.confirmed && server.handshake.confirmed);
+
+    // With `alloc` the storage is freed; without it, it stays inline.
+    let kept = |n: usize| if cfg!(feature = "alloc") { 0 } else { n };
+    for c in [&client, &server] {
+        assert_eq!(c.crypto_send.initial.capacity(), kept(INITIAL_CRYPTO_SEND));
+        assert_eq!(
+            c.crypto_send.handshake.capacity(),
+            kept(HANDSHAKE_CRYPTO_SEND)
+        );
+        assert_eq!(c.crypto_rx.capacity(), kept(CRYPTO_RECV));
+        assert!(!c.crypto_send.has_pending(Initial) && !c.crypto_send.has_pending(Handshake));
+    }
+
+    // A session ticket after release is reassembled in storage allocated
+    // again, which is held while the message is partial and freed once drained.
+    let ticket = [4, 0, 0, 14, 0, 0, 0, 60, 0, 0, 0, 0, 0, 0, 1, 7, 0, 0];
+    let base = client.crypto_rx_off[Application.index()];
+    client
+        .on_crypto(now, Application, base, &ticket[..10])
+        .unwrap();
+    assert_eq!(client.crypto_rx.capacity(), CRYPTO_RECV);
+    client
+        .on_crypto(now, Application, base + 10, &ticket[10..])
+        .unwrap();
+    assert_eq!(client.crypto_rx_off[Application.index()], base + 18);
+    assert_eq!(client.crypto_rx.capacity(), kept(CRYPTO_RECV));
+
+    // Starting the connection again allocates the buffers again.
+    client.connect(&client_cfg, now, test_rng(3)).unwrap();
+    assert_eq!(client.crypto_send.initial.capacity(), INITIAL_CRYPTO_SEND);
+    assert_eq!(
+        client.crypto_send.handshake.capacity(),
+        HANDSHAKE_CRYPTO_SEND
+    );
+    assert_eq!(client.crypto_rx.capacity(), CRYPTO_RECV);
+    assert!(client.crypto_send.written(Initial) > 0);
 }

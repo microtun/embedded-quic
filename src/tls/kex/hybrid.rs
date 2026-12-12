@@ -48,14 +48,17 @@ macro_rules! nist_hybrid {
                 Ok(())
             }
 
+            /// Write our share into `out`: the ECDHE point, then the
+            /// ML-KEM encapsulation key.
             pub(in crate::tls::kex) fn offer(
                 seed: &[u8; 32],
-            ) -> Result<[u8; OFFER_LEN], TransportError> {
+                out: &mut [u8; OFFER_LEN],
+            ) -> Result<(), TransportError> {
                 let sk = scalar(seed)?;
-                let mut out = [0; OFFER_LEN];
-                out[..$point_len].copy_from_slice(sk.public_key().to_sec1_point(false).as_bytes());
-                out[$point_len..].copy_from_slice(&$kem::offer(seed));
-                Ok(out)
+                let (point, ek) = out.split_at_mut($point_len);
+                point.copy_from_slice(sk.public_key().to_sec1_point(false).as_bytes());
+                $kem::offer(seed, ek.try_into().unwrap());
+                Ok(())
             }
 
             pub(in crate::tls::kex) fn client_agree(
@@ -70,19 +73,21 @@ macro_rules! nist_hybrid {
                 Ok(())
             }
 
+            /// Write our reply into `out`: the ECDHE point, then the
+            /// ML-KEM ciphertext.
             pub(in crate::tls::kex) fn server_agree(
                 seed: &[u8; 32],
                 offer: &[u8; OFFER_LEN],
                 shared: &mut SharedSecret,
-            ) -> Result<[u8; REPLY_LEN], TransportError> {
+                out: &mut [u8; REPLY_LEN],
+            ) -> Result<(), TransportError> {
                 let sk = scalar(seed)?;
                 let (point, ek) = offer.split_at($point_len);
                 ecdhe(&sk, point, shared)?;
-                let ct = $kem::server_agree(seed, ek.try_into().unwrap(), shared)?;
-                let mut out = [0; REPLY_LEN];
-                out[..$point_len].copy_from_slice(sk.public_key().to_sec1_point(false).as_bytes());
-                out[$point_len..].copy_from_slice(&ct);
-                Ok(out)
+                let (out_point, ct) = out.split_at_mut($point_len);
+                $kem::server_agree(seed, ek.try_into().unwrap(), shared, ct.try_into().unwrap())?;
+                out_point.copy_from_slice(sk.public_key().to_sec1_point(false).as_bytes());
+                Ok(())
             }
         }
     };
@@ -129,11 +134,12 @@ pub(super) mod x25519 {
         sk
     }
 
-    pub(in crate::tls::kex) fn offer(seed: &[u8; 32]) -> [u8; HYBRID_CLIENT_SHARE_LEN] {
-        let mut out = [0; HYBRID_CLIENT_SHARE_LEN];
-        out[..MLKEM768_EK_LEN].copy_from_slice(&kem::offer(seed));
-        out[MLKEM768_EK_LEN..].copy_from_slice(&x25519_base(&scalar(seed)));
-        out
+    /// Write our share into `out`: the ML-KEM encapsulation key, then the
+    /// X25519 public key.
+    pub(in crate::tls::kex) fn offer(seed: &[u8; 32], out: &mut [u8; HYBRID_CLIENT_SHARE_LEN]) {
+        let (ek, x) = out.split_at_mut(MLKEM768_EK_LEN);
+        kem::offer(seed, ek.try_into().unwrap());
+        x.copy_from_slice(&x25519_base(&scalar(seed)));
     }
 
     pub(in crate::tls::kex) fn client_agree(
@@ -148,19 +154,21 @@ pub(super) mod x25519 {
         Ok(())
     }
 
+    /// Write our reply into `out`: the ML-KEM ciphertext, then the X25519
+    /// public key.
     pub(in crate::tls::kex) fn server_agree(
         seed: &[u8; 32],
         offer: &[u8; HYBRID_CLIENT_SHARE_LEN],
         shared: &mut SharedSecret,
-    ) -> Result<[u8; HYBRID_SERVER_SHARE_LEN], TransportError> {
+        out: &mut [u8; HYBRID_SERVER_SHARE_LEN],
+    ) -> Result<(), TransportError> {
         let sk = scalar(seed);
         let (ek, peer) = offer.split_at(MLKEM768_EK_LEN);
         let mut x = Zeroizing::new(x25519_shared(&sk, peer.try_into().unwrap())?);
-        let ct = kem::server_agree(seed, ek.try_into().unwrap(), shared)?;
+        let (ct, x_out) = out.split_at_mut(MLKEM768_CT_LEN);
+        kem::server_agree(seed, ek.try_into().unwrap(), shared, ct.try_into().unwrap())?;
         shared.push(&mut *x);
-        let mut out = [0; HYBRID_SERVER_SHARE_LEN];
-        out[..MLKEM768_CT_LEN].copy_from_slice(&ct);
-        out[MLKEM768_CT_LEN..].copy_from_slice(&x25519_base(&sk));
-        Ok(out)
+        x_out.copy_from_slice(&x25519_base(&sk));
+        Ok(())
     }
 }

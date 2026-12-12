@@ -286,8 +286,8 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         self.recovery.pacing_at = None;
         self.recovery.pacing_credit = PACING_BURST;
         self.recovery.pto_count = 0;
-        let written = self.crypto_send[Initial.index()].written();
-        self.crypto_send[Initial.index()].on_lost(0, written, false);
+        let written = self.crypto_send.written(Initial);
+        self.crypto_send.on_lost(Initial, 0, written);
         Ok(())
     }
 

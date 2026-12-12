@@ -15,8 +15,8 @@ pub enum PeerAuth<'a> {
     /// Raw public keys (RFC 7250). The peer must
     /// prove possession of a key whose DER SubjectPublicKeyInfo has one of
     /// these SHA-256 digests (see [`Identity::spki_sha256`]). Any enabled key
-    /// type may be pinned: ML-DSA-44 (`ml-dsa-44`, default), ML-DSA-65/87,
-    /// Ed25519 (`ed25519`), P-256 (`ecdsa-p256`) or P-384 (`ecdsa-p384`).
+    /// type may be pinned: P-384 (`ecdsa-p384`, default), P-256
+    /// (`ecdsa-p256`) or Ed25519 (`ed25519`).
     ///
     /// * Server: requests a client raw public key (mutual authentication).
     /// * Client: pins the server's key.

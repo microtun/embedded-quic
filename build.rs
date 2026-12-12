@@ -48,9 +48,8 @@ fn main() {
         ) },
 
         // Signature schemes.
-        ml_dsa: { any(feature = "ml-dsa-44", feature = "ml-dsa-65", feature = "ml-dsa-87") },
         ecdsa: { any(feature = "ecdsa-p256", feature = "ecdsa-p384") },
         classical_signature: { any(ecdsa, feature = "ed25519") },
-        signature: { any(classical_signature, ml_dsa) },
+        signature: { classical_signature },
     }
 }

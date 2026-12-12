@@ -26,7 +26,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         // sample and loss detection. Until then keep just each packet's size
         // and whether it was sent after the current recovery start.
         let recovery_start = self.recovery.cc.recovery_start;
-        let mut acked = [0u32; P];
+        let mut acked = self.recovery.take_ack_scratch();
         let mut n = 0;
         for (lo, hi) in a.ranges() {
             for i in 0..P {
@@ -87,7 +87,11 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                 self.recovery.cc.grow((e & !ACK_GROWS) as u64, now, rtt);
             }
         }
+        self.recovery.put_ack_scratch(acked);
         if any_new {
+            if sp == Application {
+                self.timers.eliciting_since_ack = 0;
+            }
             if any_new_eliciting && !(self.is_client && sp == Initial) {
                 self.recovery.pto_count = 0;
             }
@@ -128,7 +132,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         self.recovery.cc.remove(p.size as u64);
         for r in p.ranges.iter() {
             match r.kind {
-                1 => self.crypto_send[p.space.index()].on_ack(r.offset, r.len as u64, false),
+                1 => self.crypto_send.on_ack(p.space, r.offset, r.len as u64),
                 2 => {
                     if let Some(si) = self.find_stream(r.stream_id) {
                         let s = &mut self.streams[si];
@@ -197,7 +201,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
     pub(super) fn requeue_sent_payload(&mut self, p: &SentPacket) {
         for r in p.ranges.iter() {
             match r.kind {
-                1 => self.crypto_send[p.space.index()].on_lost(r.offset, r.len as u64, false),
+                1 => self.crypto_send.on_lost(p.space, r.offset, r.len as u64),
                 2 => {
                     if let Some(si) = self.find_stream(r.stream_id) {
                         let s = &mut self.streams[si];

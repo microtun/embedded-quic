@@ -7,25 +7,28 @@
 //! receivers refuse a frame so that its packet is dropped unacknowledged and
 //! retransmitted by the peer.
 
+use crate::collections::FixedArray;
 use crate::ranges::RangeSet;
 
 /// Disjoint byte ranges each buffer can track (acknowledged, lost, or
 /// received islands). Chunks that extend an existing range always fit.
 pub(crate) const RANGES: usize = 8;
 
-fn ring_write<const N: usize>(data: &mut [u8; N], offset: u64, src: &[u8]) {
+fn ring_write<const N: usize>(data: &mut [u8], offset: u64, src: &[u8]) {
     if src.is_empty() {
         return;
     }
+    debug_assert_eq!(data.len(), N);
     let at = (offset % N as u64) as usize;
     let first = src.len().min(N - at);
     data[at..at + first].copy_from_slice(&src[..first]);
     data[..src.len() - first].copy_from_slice(&src[first..]);
 }
-fn ring_read<const N: usize>(data: &[u8; N], offset: u64, out: &mut [u8]) {
+fn ring_read<const N: usize>(data: &[u8], offset: u64, out: &mut [u8]) {
     if out.is_empty() {
         return;
     }
+    debug_assert_eq!(data.len(), N);
     let at = (offset % N as u64) as usize;
     let first = out.len().min(N - at);
     let (a, b) = out.split_at_mut(first);
@@ -65,7 +68,7 @@ impl StreamId {
 /// Send-side buffer: holds data from the lowest unacknowledged offset.
 /// Storage is a ring of `N` bytes indexed by `offset % N`.
 pub struct SendBuf<const N: usize, const R: usize = RANGES> {
-    data: [u8; N],
+    data: FixedArray<u8, N>,
     /// All data below `base` is acknowledged and dropped.
     base: u64,
     /// Offset after the last byte written by the application.
@@ -97,7 +100,7 @@ impl<const N: usize, const R: usize> SendBuf<N, R> {
     pub const fn new() -> Self {
         assert!(N > 0 && R > 0);
         Self {
-            data: [0; N],
+            data: FixedArray::new(),
             base: 0,
             end: 0,
             next: 0,
@@ -108,6 +111,16 @@ impl<const N: usize, const R: usize> SendBuf<N, R> {
             fin_acked: false,
             fin_lost: false,
         }
+    }
+    /// Allocate the storage (`alloc` only); see [`FixedArray::allocate`].
+    pub fn allocate(&mut self) -> Result<(), ()> {
+        self.data.allocate()
+    }
+    #[cfg(test)]
+    pub fn allocated() -> Self {
+        let mut b = Self::new();
+        b.allocate().unwrap();
+        b
     }
     pub fn reset(&mut self) {
         self.base = 0;
@@ -120,8 +133,23 @@ impl<const N: usize, const R: usize> SendBuf<N, R> {
         self.fin_acked = false;
         self.fin_lost = false;
     }
+    /// Empty the buffer and free its storage (`alloc` only). Until the next
+    /// [`allocate`](Self::allocate) it accepts no data; acknowledgments and
+    /// losses for earlier offsets are ignored.
+    pub fn release(&mut self) {
+        self.reset();
+        self.data.release();
+    }
+    /// Bytes of storage: `N`, or 0 while unallocated or released.
+    #[cfg(test)]
+    pub fn capacity(&self) -> usize {
+        self.data.len()
+    }
     pub fn free_space(&self) -> usize {
-        N - (self.end - self.base) as usize
+        // `data` holds `N` bytes, or none while unallocated or released.
+        self.data
+            .len()
+            .saturating_sub((self.end - self.base) as usize)
     }
     pub fn written(&self) -> u64 {
         self.end
@@ -133,14 +161,14 @@ impl<const N: usize, const R: usize> SendBuf<N, R> {
     /// Append data; returns bytes accepted.
     pub fn write(&mut self, src: &[u8]) -> usize {
         let n = src.len().min(self.free_space());
-        ring_write(&mut self.data, self.end, &src[..n]);
+        ring_write::<N>(&mut self.data, self.end, &src[..n]);
         self.end += n as u64;
         n
     }
 
     pub fn copy_out(&self, offset: u64, out: &mut [u8]) {
         debug_assert!(offset >= self.base && offset + out.len() as u64 <= self.end);
-        ring_read(&self.data, offset, out);
+        ring_read::<N>(&self.data, offset, out);
     }
 
     /// Whether anything (retransmission, fresh data or a FIN) is ready, given
@@ -270,7 +298,7 @@ impl<const N: usize, const R: usize> SendBuf<N, R> {
 /// Receive-side ring buffer with out-of-order reassembly. The window is `N`
 /// bytes past the application's read offset.
 pub struct RecvBuf<const N: usize, const R: usize = RANGES> {
-    data: [u8; N],
+    data: FixedArray<u8, N>,
     read: u64,
     /// Received ranges, all at or above `read`.
     present: RangeSet<R>,
@@ -294,12 +322,22 @@ impl<const N: usize, const R: usize> RecvBuf<N, R> {
     pub const fn new() -> Self {
         assert!(N > 0 && R > 0);
         Self {
-            data: [0; N],
+            data: FixedArray::new(),
             read: 0,
             present: RangeSet::new(),
             fin_size: None,
             highest: 0,
         }
+    }
+    /// Allocate the storage (`alloc` only); see [`FixedArray::allocate`].
+    pub fn allocate(&mut self) -> Result<(), ()> {
+        self.data.allocate()
+    }
+    #[cfg(test)]
+    pub fn allocated() -> Self {
+        let mut b = Self::new();
+        b.allocate().unwrap();
+        b
     }
     pub fn reset(&mut self) {
         self.read = 0;
@@ -337,7 +375,7 @@ impl<const N: usize, const R: usize> RecvBuf<N, R> {
             if !self.present.insert(s, end) {
                 return Err(RecvError::Fragmented);
             }
-            ring_write(&mut self.data, s, &src[(s - offset) as usize..]);
+            ring_write::<N>(&mut self.data, s, &src[(s - offset) as usize..]);
         }
         if fin {
             self.fin_size = Some(end);
@@ -357,7 +395,7 @@ impl<const N: usize, const R: usize> RecvBuf<N, R> {
     /// Read in-order data. Returns (bytes, fin_reached).
     pub fn read(&mut self, out: &mut [u8]) -> (usize, bool) {
         let n = self.readable().min(out.len());
-        ring_read(&self.data, self.read, &mut out[..n]);
+        ring_read::<N>(&self.data, self.read, &mut out[..n]);
         self.read += n as u64;
         self.present.remove_below(self.read);
         (n, self.is_finished())
@@ -387,7 +425,7 @@ impl<const N: usize, const R: usize> RecvBuf<N, R> {
 
 /// Linear reassembly buffer for CRYPTO data (one level at a time).
 pub struct CryptoRecv<const N: usize, const R: usize = RANGES> {
-    data: [u8; N],
+    data: FixedArray<u8, N>,
     /// Stream offset of `data[0]`.
     base: u64,
     /// Received ranges, all at or above `base`.
@@ -398,14 +436,37 @@ impl<const N: usize, const R: usize> CryptoRecv<N, R> {
     pub const fn new() -> Self {
         assert!(N > 0 && R > 0);
         Self {
-            data: [0; N],
+            data: FixedArray::new(),
             base: 0,
             present: RangeSet::new(),
         }
     }
+    /// Allocate the storage (`alloc` only); see [`FixedArray::allocate`].
+    pub fn allocate(&mut self) -> Result<(), ()> {
+        self.data.allocate()
+    }
+    #[cfg(test)]
+    pub fn allocated() -> Self {
+        let mut b = Self::new();
+        b.allocate().unwrap();
+        b
+    }
     pub fn reset(&mut self, base: u64) {
         self.base = base;
         self.present.clear();
+    }
+    /// Free the storage (`alloc` only) while keeping the stream position.
+    /// Only call this with nothing unconsumed; [`allocate`](Self::allocate)
+    /// before storing more data.
+    pub fn release(&mut self) {
+        debug_assert!(!self.has_unconsumed());
+        self.present.clear();
+        self.data.release();
+    }
+    /// Bytes of storage: `N`, or 0 while unallocated or released.
+    #[cfg(test)]
+    pub fn capacity(&self) -> usize {
+        self.data.len()
     }
     pub fn has_unconsumed(&self) -> bool {
         !self.present.is_empty()
@@ -424,6 +485,7 @@ impl<const N: usize, const R: usize> CryptoRecv<N, R> {
         if !self.present.insert(s, end) {
             return Err(RecvError::Fragmented);
         }
+        debug_assert_eq!(self.data.len(), N, "crypto receive buffer released");
         let at = (s - self.base) as usize;
         self.data[at..(end - self.base) as usize].copy_from_slice(&src[(s - offset) as usize..]);
         Ok(())
@@ -467,7 +529,7 @@ mod tests {
     fn recv_buf_contig_matches_model() {
         let mut x = X(0x9e37_79b9_7f4a_7c15);
         for _ in 0..300 {
-            let mut b = RecvBuf::<64, 64>::new();
+            let mut b = RecvBuf::<64, 64>::allocated();
             let total = 1 + x.n(400);
             let stream: [u8; 512] = core::array::from_fn(|i| i as u8);
             let mut model = [false; 512];
@@ -502,7 +564,7 @@ mod tests {
     fn crypto_recv_contig_matches_model() {
         let mut x = X(0x1234_5678_9abc_def0);
         for _ in 0..300 {
-            let mut c = CryptoRecv::<128, 64>::new();
+            let mut c = CryptoRecv::<128, 64>::allocated();
             let src: [u8; 1024] = core::array::from_fn(|i| (i * 7) as u8);
             let mut model = [false; 1024];
             let mut base = 0u64;
@@ -535,7 +597,7 @@ mod tests {
     fn send_matches_byte_state_model() {
         const N: usize = 65;
         // Enough ranges for any fragmentation of N bytes: no widening.
-        let mut send = SendBuf::<N, 64>::new();
+        let mut send = SendBuf::<N, 64>::allocated();
         // 0 = unmarked, 1 = ACKed, 2 = lost. This mirrors the old byte arrays.
         let mut model = [0u8; N];
         let (mut base, mut end, mut next) = (0u64, 0u64, 0u64);
@@ -618,7 +680,7 @@ mod tests {
 
     #[test]
     fn send_ack_loss_overlap_and_odd_ring_wrap() {
-        let mut s = SendBuf::<19>::new();
+        let mut s = SendBuf::<19>::allocated();
         // Advance the base to force the next write to wrap.
         assert_eq!(s.write(&[1; 13]), 13);
         let c = s.next_chunk(19, 100, 100).unwrap();
@@ -653,7 +715,7 @@ mod tests {
 
     #[test]
     fn receive_odd_ring_and_reset() {
-        let mut r = RecvBuf::<19>::new();
+        let mut r = RecvBuf::<19>::allocated();
         r.insert(0, &[1; 13], false).unwrap();
         assert_eq!(r.read(&mut [0; 13]), (13, false));
         r.insert(20, &[3; 12], true).unwrap();
@@ -675,7 +737,7 @@ mod tests {
 
     #[test]
     fn send_buf_flow() {
-        let mut s = SendBuf::<16>::new();
+        let mut s = SendBuf::<16>::allocated();
         assert_eq!(s.write(b"hello world, this is long"), 16);
         let c = s.next_chunk(10, 100, 100).unwrap();
         assert_eq!((c.offset, c.len), (0, 10));
@@ -702,7 +764,7 @@ mod tests {
 
     #[test]
     fn fragmented_ack_and_loss_keep_monotonic_sent_offset() {
-        let mut s = SendBuf::<64, 64>::new();
+        let mut s = SendBuf::<64, 64>::allocated();
         s.write(&[7; 64]);
         let c = s.next_chunk(64, 64, 64).unwrap();
         s.on_sent(&c);
@@ -723,7 +785,7 @@ mod tests {
 
     #[test]
     fn fragmented_receive_and_wrap() {
-        let mut r = RecvBuf::<64, 64>::new();
+        let mut r = RecvBuf::<64, 64>::allocated();
         for i in (1..64).step_by(2) {
             r.insert(i, &[i as u8], false).unwrap();
         }
@@ -741,7 +803,7 @@ mod tests {
 
     #[test]
     fn recv_buf_reassembly() {
-        let mut r = RecvBuf::<8>::new();
+        let mut r = RecvBuf::<8>::allocated();
         r.insert(4, b"efgh", true).unwrap();
         assert_eq!(r.readable(), 0);
         r.insert(0, b"abcd", false).unwrap();
@@ -753,7 +815,7 @@ mod tests {
 
     #[test]
     fn crypto_recv() {
-        let mut c = CryptoRecv::<16>::new();
+        let mut c = CryptoRecv::<16>::allocated();
         c.insert(4, b"5678").unwrap();
         assert!(c.contiguous().is_empty());
         c.insert(0, b"1234").unwrap();
@@ -767,7 +829,7 @@ mod tests {
 
     #[test]
     fn crypto_recv_refuses_extra_fragments_without_change() {
-        let mut c = CryptoRecv::<32, 2>::new();
+        let mut c = CryptoRecv::<32, 2>::allocated();
         c.insert(2, b"c").unwrap();
         c.insert(6, b"g").unwrap();
         assert_eq!(c.insert(10, b"k"), Err(RecvError::Fragmented));
@@ -792,7 +854,7 @@ mod tests {
         let mut x = X(0x51f1_5eed);
         let mut refused = 0;
         for _ in 0..200 {
-            let mut r = RecvBuf::<128, 2>::new();
+            let mut r = RecvBuf::<128, 2>::allocated();
             let src: [u8; 400] = core::array::from_fn(|i| (i * 13) as u8);
             let mut acked = [false; 400];
             let mut out = [0u8; 400];
@@ -838,7 +900,7 @@ mod tests {
         let mut x = X(0xacc0_1ade);
         let mut full = 0;
         for _ in 0..200 {
-            let mut s = SendBuf::<96, 2>::new();
+            let mut s = SendBuf::<96, 2>::allocated();
             assert_eq!(s.write(&[5; 96]), 96);
             s.fin = true;
             let mut truly_acked = [false; 96];

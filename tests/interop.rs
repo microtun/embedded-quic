@@ -85,12 +85,6 @@ impl TestKey {
                 der.extend_from_slice(&self.secret[..32]);
                 der
             }
-            #[cfg(feature = "ml-dsa-44")]
-            KeyKind::MlDsa44 => unreachable!("ring-backed interop tests use classical keys"),
-            #[cfg(feature = "ml-dsa-65")]
-            KeyKind::MlDsa65 => unreachable!("ring-backed interop tests use classical keys"),
-            #[cfg(feature = "ml-dsa-87")]
-            KeyKind::MlDsa87 => unreachable!("ring-backed interop tests use classical keys"),
         }
     }
     fn certified(&self) -> Arc<CertifiedKey> {

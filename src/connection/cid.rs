@@ -10,7 +10,7 @@ pub(super) struct PeerCids {
     pub(super) spare: Option<(u64, ConnectionId, [u8; RESET_TOKEN_LEN])>,
     /// Sequence number of the active peer CID.
     pub(super) seq: u64,
-    pub(super) retire_queue: BoundedDeque<u64, RETIRE_LIMIT>,
+    pub(super) retire_queue: heapless::Deque<u64, RETIRE_LIMIT>,
     /// Retirements queued or in flight and not yet acknowledged. Bounded by
     /// `RETIRE_LIMIT`, so a requeue after loss always finds a free slot.
     pub(super) retire_outstanding: u8,
@@ -24,7 +24,7 @@ impl PeerCids {
         reset_token: None,
         spare: None,
         seq: 0,
-        retire_queue: BoundedDeque::new(),
+        retire_queue: heapless::Deque::new(),
         retire_outstanding: 0,
         max_retire_prior_to: 0,
         retired: crate::ranges::RangeSet::new(),
@@ -146,13 +146,6 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                 code::CONNECTION_ID_LIMIT_ERROR,
                 "too many unacknowledged retirements",
             ));
-        }
-        // Queue entries never exceed `retire_outstanding`, and a deque never
-        // gives memory back, so reserving here keeps `requeue_retire`
-        // infallible even with an allocator-backed queue.
-        let outstanding = self.peer_cids.retire_outstanding as usize + 1;
-        if self.peer_cids.retire_queue.reserve_to(outstanding).is_err() {
-            return Err(TransportError::internal("out of memory"));
         }
         if !self.peer_cids.retired.insert(seq, seq + 1) {
             return Err(TransportError::new(

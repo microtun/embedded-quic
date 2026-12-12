@@ -1,7 +1,7 @@
 //! The sans-io QUIC connection state machine.
 
 use crate::codec::{BufferFull, Reader, Writer};
-use crate::collections::{BoundedDeque, BoundedVec};
+use crate::collections::BoundedVec;
 use crate::config::{Config, PeerAuth};
 use crate::crypto::{self, DirectionalKeys, HeaderKey, PacketKey, TAG_LEN, TrafficSecret};
 use crate::entropy::FillResult;
@@ -20,45 +20,31 @@ use crate::transport_params::{
 use crate::types::*;
 use zeroize::{Zeroize, Zeroizing};
 
-// CRYPTO send/receive capacity fits the largest enabled authentication flight
-// plus Initial messages. Preserve the existing small classical/ML-DSA-44 builds.
-const AUTH_CRYPTO_SEND: usize = {
-    let raw = if cfg!(feature = "ml-dsa-87") {
-        8 * 1024
-    } else if cfg!(feature = "ml-dsa-65") {
-        6 * 1024
-    } else if cfg!(feature = "ml-dsa-44") {
-        5 * 1024
-    } else {
-        1024
-    };
-    let flight = crate::tls::AUTH_FLIGHT_BUF.div_ceil(1024) * 1024;
-    if flight > raw { flight } else { raw }
-};
-// A client's retried ClientHello needs no room beside the first: the
-// HelloRetryRequest proves the server read it, so the sink releases it.
+// CRYPTO send capacity per level: exactly the largest flight we encode at
+// that level. The ring is indexed by offset modulo its size, so no rounding.
+// Initial: a client's ClientHello, or a server's HelloRetryRequest plus
+// ServerHello. A client's retried ClientHello needs no room beside the
+// first: the HelloRetryRequest proves the server read it, so the sink
+// releases it.
 const INITIAL_CRYPTO_SEND: usize = {
     let client = crate::tls::CLIENT_HELLO_BUF;
     let server = crate::tls::HELLO_RETRY_BUF + crate::tls::SERVER_HELLO_BUF;
-    let largest = if client > server { client } else { server };
-    largest.div_ceil(1024) * 1024
+    if client > server { client } else { server }
 };
-const CRYPTO_SEND: usize = if AUTH_CRYPTO_SEND > INITIAL_CRYPTO_SEND {
-    AUTH_CRYPTO_SEND
-} else {
-    INITIAL_CRYPTO_SEND
-};
-const _: () = assert!(CRYPTO_SEND >= crate::tls::AUTH_FLIGHT_BUF);
-const _: () = assert!(
-    CRYPTO_SEND >= crate::tls::CLIENT_HELLO_BUF
-        && CRYPTO_SEND >= crate::tls::HELLO_RETRY_BUF + crate::tls::SERVER_HELLO_BUF
-);
+// Handshake: the largest authentication flight (the server's; the client's
+// is smaller).
+const HANDSHAKE_CRYPTO_SEND: usize = crate::tls::AUTH_FLIGHT_BUF;
 // Even a single-group endpoint must be able to receive a peer's ClientHello
 // containing every supported group plus additional unsupported groups.
-const CRYPTO_RECV: usize = if CRYPTO_SEND > 8 * 1024 {
-    CRYPTO_SEND
-} else {
-    8 * 1024
+const CRYPTO_RECV: usize = {
+    let mut n = 8 * 1024;
+    if INITIAL_CRYPTO_SEND > n {
+        n = INITIAL_CRYPTO_SEND;
+    }
+    if HANDSHAKE_CRYPTO_SEND > n {
+        n = HANDSHAKE_CRYPTO_SEND;
+    }
+    n
 };
 // Reserve space for eight two-packet PTO rounds even when normal tracking is full.
 const PTO_RESERVE: usize = 16;
@@ -730,6 +716,11 @@ impl<const B: usize> Stream<B> {
         events: StreamEvents::NONE,
     };
 
+    fn allocate(&mut self) -> Result<(), ()> {
+        self.send.allocate()?;
+        self.recv.allocate()
+    }
+
     fn init(&mut self, id: u64, has_send: bool, has_recv: bool, peer_max: u64) {
         self.active = true;
         self.id = id;
@@ -788,18 +779,128 @@ impl<const B: usize> Stream<B> {
     }
 }
 
+/// CRYPTO send buffers for the Initial and Handshake levels, each sized for
+/// the largest flight at its level. Nothing is sent as 1-RTT CRYPTO data, so
+/// queries for the application space report nothing and updates do nothing.
+struct CryptoSend {
+    initial: SendBuf<INITIAL_CRYPTO_SEND>,
+    handshake: SendBuf<HANDSHAKE_CRYPTO_SEND>,
+}
+
+/// Evaluate `$body` with `$b` bound to `$initial` or `$handshake` for
+/// packet space `$sp`, or `$app` for the application space. The two
+/// buffers have different types, so a closure cannot take either.
+macro_rules! with_crypto_buf {
+    ($sp:expr, $initial:expr, $handshake:expr, $b:ident => $body:expr, $app:expr) => {
+        match $sp {
+            Initial => {
+                let $b = $initial;
+                $body
+            }
+            Handshake => {
+                let $b = $handshake;
+                $body
+            }
+            Application => $app,
+        }
+    };
+}
+
+impl CryptoSend {
+    const NEW: Self = Self {
+        initial: SendBuf::new(),
+        handshake: SendBuf::new(),
+    };
+
+    fn allocate(&mut self) -> Result<(), ()> {
+        self.initial.allocate()?;
+        self.handshake.allocate()
+    }
+
+    fn reset(&mut self) {
+        self.initial.reset();
+        self.handshake.reset();
+    }
+
+    /// Empty both buffers and, with `alloc`, free their storage until the
+    /// next `allocate`.
+    fn release(&mut self) {
+        self.initial.release();
+        self.handshake.release();
+    }
+
+    fn written(&self, sp: PacketSpace) -> u64 {
+        with_crypto_buf!(sp, &self.initial, &self.handshake, b => b.written(), 0)
+    }
+
+    fn has_pending(&self, sp: PacketSpace) -> bool {
+        with_crypto_buf!(sp, &self.initial, &self.handshake, b => b.has_pending(u64::MAX), false)
+    }
+
+    fn next_chunk(&self, sp: PacketSpace, max_len: usize) -> Option<Chunk> {
+        with_crypto_buf!(
+            sp,
+            &self.initial,
+            &self.handshake,
+            b => b.next_chunk(max_len, u64::MAX, u64::MAX),
+            None
+        )
+    }
+
+    fn copy_out(&self, sp: PacketSpace, offset: u64, out: &mut [u8]) {
+        with_crypto_buf!(
+            sp,
+            &self.initial,
+            &self.handshake,
+            b => b.copy_out(offset, out),
+            unreachable!("no 1-RTT CRYPTO data")
+        )
+    }
+
+    fn on_sent(&mut self, sp: PacketSpace, c: &Chunk) {
+        with_crypto_buf!(sp, &mut self.initial, &mut self.handshake, b => b.on_sent(c), ())
+    }
+
+    fn on_ack(&mut self, sp: PacketSpace, offset: u64, len: u64) {
+        with_crypto_buf!(
+            sp,
+            &mut self.initial,
+            &mut self.handshake,
+            b => b.on_ack(offset, len, false),
+            ()
+        )
+    }
+
+    fn on_lost(&mut self, sp: PacketSpace, offset: u64, len: u64) {
+        with_crypto_buf!(
+            sp,
+            &mut self.initial,
+            &mut self.handshake,
+            b => b.on_lost(offset, len, false),
+            ()
+        )
+    }
+
+    fn requeue_unacked(&mut self, sp: PacketSpace) {
+        with_crypto_buf!(sp, &mut self.initial, &mut self.handshake, b => b.requeue_unacked(), ())
+    }
+
+    /// Append `data`; returns bytes accepted.
+    fn write(&mut self, sp: PacketSpace, data: &[u8]) -> usize {
+        with_crypto_buf!(sp, &mut self.initial, &mut self.handshake, b => b.write(data), 0)
+    }
+}
+
 struct Sink<'b> {
-    bufs: &'b mut [SendBuf<CRYPTO_SEND>; 2],
+    bufs: &'b mut CryptoSend,
 }
 
 impl HandshakeSink for Sink<'_> {
     fn write(&mut self, level: Level, data: &[u8]) -> Result<(), TransportError> {
-        let b = match level {
-            Level::Initial => &mut self.bufs[Initial.index()],
-            Level::Handshake => &mut self.bufs[Handshake.index()],
-            Level::OneRtt => return Err(TransportError::internal("no 1-RTT handshake data")),
-        };
-        if b.write(data) != data.len() {
+        if level == Level::OneRtt {
+            return Err(TransportError::internal("no 1-RTT handshake data"));
+        }
+        if self.bufs.write(space_of(level), data) != data.len() {
             return Err(TransportError::new(
                 code::CRYPTO_BUFFER_EXCEEDED,
                 "crypto send buffer full",
@@ -811,11 +912,9 @@ impl HandshakeSink for Sink<'_> {
     fn release(&mut self, level: Level) {
         // Treat everything sent so far as acknowledged. Bytes not yet sent
         // stay queued; on_ack never moves past the sent offset.
-        let i = space_of(level).index();
-        if let Some(b) = self.bufs.get_mut(i) {
-            let written = b.written();
-            b.on_ack(0, written, false);
-        }
+        let sp = space_of(level);
+        let written = self.bufs.written(sp);
+        self.bufs.on_ack(sp, 0, written);
     }
 }
 
@@ -875,7 +974,9 @@ pub struct Connection<
     state: State,
     is_client: bool,
     tls: Tls,
-    local_tp: BoundedVec<u8, LOCAL_TP_CAPACITY, u8>,
+    /// Inline even with `alloc`: always present, and smaller than a heap
+    /// allocation plus its handle.
+    local_tp: heapless::Vec<u8, LOCAL_TP_CAPACITY, u8>,
 
     scid: ConnectionId,
     dcid: ConnectionId,
@@ -889,7 +990,7 @@ pub struct Connection<
     /// Failed packet authentications across all keys (RFC 9001 §6.6).
     failed_auth: u64,
 
-    crypto_send: [SendBuf<CRYPTO_SEND>; 2],
+    crypto_send: CryptoSend,
     crypto_rx: CryptoRecv<CRYPTO_RECV>,
     // Consumed offsets for each independent CRYPTO stream. The receive
     // buffer is reset and reused when TLS advances to the next level.
@@ -956,7 +1057,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             state: State::Idle,
             is_client: false,
             tls: Tls::EMPTY,
-            local_tp: BoundedVec::new(),
+            local_tp: heapless::Vec::new(),
             scid: ConnectionId::EMPTY,
             dcid: ConnectionId::EMPTY,
             odcid: ConnectionId::EMPTY,
@@ -966,7 +1067,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             keys: [None, None],
             app: None,
             failed_auth: 0,
-            crypto_send: [SendBuf::new(), SendBuf::new()],
+            crypto_send: CryptoSend::NEW,
             crypto_rx: CryptoRecv::new(),
             crypto_rx_off: [0; 3],
             streams: [const { Stream::NEW }; S],
@@ -997,8 +1098,16 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         }
     }
 
-    /// Heap-allocate an idle connection. Intermediate stack usage depends on
-    /// the compiler and optimization level; measure it on the target.
+    /// Heap-allocate an idle connection.
+    ///
+    /// With `alloc`, the stream buffers (sized by `B`), the sent-packet table
+    /// (sized by `P`) and the crypto buffers are not part of the connection
+    /// value: they are allocated on the heap when the connection is first
+    /// started by [`connect`](Self::connect) or [`accept`](Self::accept), and
+    /// reused if it is started again. The crypto buffers are freed once the
+    /// handshake is confirmed. The value itself is a few kilobytes
+    /// (more with more algorithms enabled) plus about 320 bytes per stream
+    /// slot, so under 20 KB at the 32-slot maximum.
     #[cfg(feature = "alloc")]
     pub fn new_boxed() -> alloc::boxed::Box<Self> {
         alloc::boxed::Box::write(alloc::boxed::Box::<Self>::new_uninit(), Self::new())
@@ -1066,6 +1175,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         {
             return Err(Error::InvalidConfig("invalid peer authentication policy"));
         }
+        self.allocate_buffers()?;
         self.clear_secrets();
         // Reset in place, group by group (avoids a large temporary on the
         // stack). Every field is reset here or by `clear_secrets`, except
@@ -1081,9 +1191,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         self.peer_cids = PeerCids::NEW;
         self.spaces = [Space::NEW, Space::NEW, Space::NEW];
         self.failed_auth = 0;
-        for b in &mut self.crypto_send {
-            b.reset();
-        }
+        self.crypto_send.reset();
         self.crypto_rx.reset(0);
         self.crypto_rx_off = [0; 3];
         for s in &mut self.streams {
@@ -1113,9 +1221,24 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         Ok(())
     }
 
-    /// Fails (with `WouldBlock`) only if an allocator-backed buffer cannot
-    /// be allocated.
-    fn encode_local_tp(&mut self) -> Result<(), Error> {
+    /// Allocate the stream, crypto, sent-packet and datagram buffers (`alloc` only;
+    /// inline otherwise). The stream table itself stays inline, so idle
+    /// connections can be inspected without them. Done before the connection changes state, so a
+    /// failure leaves it as it was. Fails with `WouldBlock` if the allocator
+    /// is exhausted.
+    fn allocate_buffers(&mut self) -> Result<(), Error> {
+        let oom = |()| Error::WouldBlock;
+        for s in &mut self.streams {
+            s.allocate().map_err(oom)?;
+        }
+        self.crypto_send.allocate().map_err(oom)?;
+        self.crypto_rx.allocate().map_err(oom)?;
+        self.recovery.allocate().map_err(oom)?;
+        self.datagrams.send.allocate().map_err(oom)?;
+        self.datagrams.recv.allocate().map_err(oom)
+    }
+
+    fn encode_local_tp(&mut self) {
         let mut p = TransportParams::DEFAULT;
         if !self.is_client {
             p.original_dcid = Some(self.handshake.tp_odcid);
@@ -1138,12 +1261,11 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         p.max_datagram_frame_size = Self::LOCAL_MAX_DATAGRAM_FRAME;
         self.local_tp
             .resize(LOCAL_TP_CAPACITY, 0)
-            .map_err(|_| Error::WouldBlock)?;
+            .expect("inline capacity");
         let mut w = Writer::new(self.local_tp.as_mut_slice());
         p.encode(&mut w).expect("transport params fit");
         let len = w.len();
         self.local_tp.truncate(len);
-        Ok(())
     }
 
     fn install_initial_keys(&mut self, dcid: &[u8]) {
@@ -1180,10 +1302,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         self.odcid = self.dcid;
         let odcid = self.odcid;
         self.install_initial_keys(odcid.as_slice());
-        if let Err(e) = self.encode_local_tp() {
-            self.abort();
-            return Err(e);
-        }
+        self.encode_local_tp();
         let mut sink = Sink {
             bufs: &mut self.crypto_send,
         };
@@ -1261,10 +1380,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             None => self.handshake.tp_odcid = dcid,
         }
         self.install_initial_keys(dcid.as_slice());
-        if let Err(e) = self.encode_local_tp() {
-            self.abort();
-            return Err(e);
-        }
+        self.encode_local_tp();
         self.tls.start_server(random, *x);
         drop(x);
         self.handle_datagram(now, datagram);

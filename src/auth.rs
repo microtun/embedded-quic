@@ -3,7 +3,6 @@
 //! * `ecdsa-p256`: ecdsa_secp256r1_sha256 with an id-ecPublicKey/secp256r1 SPKI (RFC 5480).
 //! * `ecdsa-p384`: ecdsa_secp384r1_sha384 with an id-ecPublicKey/secp384r1 SPKI (RFC 5480).
 //! * `ed25519`: ed25519 (RFC 8446 §4.2.3) with an id-Ed25519 SPKI (RFC 8410).
-//! * `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`: pure ML-DSA (FIPS 204, draft-ietf-tls-mldsa) with variant-specific id-ML-DSA SPKI (RFC 9881).
 //!
 //! Raw public key peers are pinned by the SHA-256 digest of their DER
 //! SubjectPublicKeyInfo. The digest has the same size for every algorithm.
@@ -27,10 +26,6 @@ pub(crate) const ECDSA_P384_SHA384: u16 = 0x0503;
 #[cfg(feature = "ed25519")]
 pub(crate) const ED25519: u16 = 0x0807;
 
-/// TLS SignatureScheme for pure ML-DSA-44 (draft-ietf-tls-mldsa).
-#[cfg(feature = "ml-dsa-44")]
-pub(crate) const ML_DSA_44: u16 = 0x0904;
-
 /// Enabled signature schemes in local preference order, with encoding limits.
 #[derive(Clone, Copy)]
 struct SchemeInfo {
@@ -40,24 +35,6 @@ struct SchemeInfo {
 }
 
 const SIGNATURES: &[SchemeInfo] = &[
-    #[cfg(feature = "ml-dsa-87")]
-    SchemeInfo {
-        id: ML_DSA_87,
-        spki_len: 2614,
-        sig_len: 4627,
-    },
-    #[cfg(feature = "ml-dsa-65")]
-    SchemeInfo {
-        id: ML_DSA_65,
-        spki_len: 1974,
-        sig_len: 3309,
-    },
-    #[cfg(feature = "ml-dsa-44")]
-    SchemeInfo {
-        id: ML_DSA_44,
-        spki_len: 1334,
-        sig_len: 2420,
-    },
     #[cfg(feature = "ecdsa-p384")]
     SchemeInfo {
         id: ECDSA_P384_SHA384,
@@ -89,8 +66,8 @@ pub(crate) const SCHEMES: &[u16] = &{
     ids
 };
 
-// RFC 5480, RFC 8410 and RFC 9881. Only named curves and absent
-// parameters for Ed25519 / ML-DSA are accepted.
+// RFC 5480 and RFC 8410. Only named curves and absent parameters for
+// Ed25519 are accepted.
 #[cfg(ecdsa)]
 const EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 #[cfg(feature = "ecdsa-p256")]
@@ -99,16 +76,6 @@ static P256_CURVE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.1004
 static P384_CURVE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
 #[cfg(feature = "ed25519")]
 const ED25519_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
-#[cfg(feature = "ml-dsa-44")]
-const ML_DSA_44_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.17");
-#[cfg(feature = "ml-dsa-65")]
-const ML_DSA_65_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.18");
-#[cfg(feature = "ml-dsa-87")]
-const ML_DSA_87_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.19");
-#[cfg(feature = "ml-dsa-65")]
-pub(crate) const ML_DSA_65: u16 = 0x0905;
-#[cfg(feature = "ml-dsa-87")]
-pub(crate) const ML_DSA_87: u16 = 0x0906;
 
 #[cfg(ecdsa)]
 fn ec_algorithm(curve: &'static ObjectIdentifier) -> AlgorithmIdentifierRef<'static> {
@@ -118,7 +85,7 @@ fn ec_algorithm(curve: &'static ObjectIdentifier) -> AlgorithmIdentifierRef<'sta
     }
 }
 
-#[cfg(any(feature = "ed25519", ml_dsa))]
+#[cfg(feature = "ed25519")]
 fn parameterless_algorithm(oid: ObjectIdentifier) -> AlgorithmIdentifierRef<'static> {
     AlgorithmIdentifierRef {
         oid,
@@ -150,13 +117,6 @@ pub(crate) const MAX_SPKI_LEN: usize = ENCODING_BUDGET.0;
 pub(crate) const MAX_SIG_LEN: usize = ENCODING_BUDGET.1;
 
 enum SigningKey {
-    // Keep only the seed in the long-lived identity; expand on demand.
-    #[cfg(feature = "ml-dsa-65")]
-    MlDsa65(zeroize::Zeroizing<ml_dsa::Seed>),
-    #[cfg(feature = "ml-dsa-87")]
-    MlDsa87(zeroize::Zeroizing<ml_dsa::Seed>),
-    #[cfg(feature = "ml-dsa-44")]
-    MlDsa44(zeroize::Zeroizing<ml_dsa::Seed>),
     #[cfg(feature = "ecdsa-p256")]
     P256(p256::ecdsa::SigningKey),
     #[cfg(feature = "ecdsa-p384")]
@@ -215,44 +175,6 @@ impl Identity {
         )
     }
 
-    /// An ML-DSA-65 identity from a 32-byte FIPS 204 key generation seed.
-    /// Generate the seed using a cryptographically secure RNG; every seed is valid.
-    #[cfg(feature = "ml-dsa-65")]
-    pub fn from_ml_dsa_65_seed(seed: &[u8; 32]) -> Self {
-        let seed = zeroize::Zeroizing::new(ml_dsa::Seed::from(*seed));
-        let key = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa65>::from_seed(&seed);
-        let public = key.verifying_key().encode();
-        Self::new(
-            SigningKey::MlDsa65(seed),
-            parameterless_algorithm(ML_DSA_65_OID),
-            &public,
-        )
-    }
-    /// An ML-DSA-87 identity from a securely generated 32-byte seed.
-    #[cfg(feature = "ml-dsa-87")]
-    pub fn from_ml_dsa_87_seed(seed: &[u8; 32]) -> Self {
-        let seed = zeroize::Zeroizing::new(ml_dsa::Seed::from(*seed));
-        let key = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa87>::from_seed(&seed);
-        let public = key.verifying_key().encode();
-        Self::new(
-            SigningKey::MlDsa87(seed),
-            parameterless_algorithm(ML_DSA_87_OID),
-            &public,
-        )
-    }
-    /// An ML-DSA-44 identity from a securely generated 32-byte seed.
-    #[cfg(feature = "ml-dsa-44")]
-    pub fn from_ml_dsa_44_seed(seed: &[u8; 32]) -> Self {
-        let seed = zeroize::Zeroizing::new(ml_dsa::Seed::from(*seed));
-        let key = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(&seed);
-        let public = key.verifying_key().encode();
-        Self::new(
-            SigningKey::MlDsa44(seed),
-            parameterless_algorithm(ML_DSA_44_OID),
-            &public,
-        )
-    }
-
     fn new(key: SigningKey, algorithm: AlgorithmIdentifierRef<'_>, public: &[u8]) -> Self {
         let mut spki = [0u8; MAX_SPKI_LEN];
         let len = SubjectPublicKeyInfoRef {
@@ -286,12 +208,6 @@ impl Identity {
     /// The TLS SignatureScheme this identity signs with.
     pub(crate) fn scheme(&self) -> u16 {
         match self.key {
-            #[cfg(feature = "ml-dsa-65")]
-            SigningKey::MlDsa65(_) => ML_DSA_65,
-            #[cfg(feature = "ml-dsa-87")]
-            SigningKey::MlDsa87(_) => ML_DSA_87,
-            #[cfg(feature = "ml-dsa-44")]
-            SigningKey::MlDsa44(_) => ML_DSA_44,
             #[cfg(feature = "ecdsa-p256")]
             SigningKey::P256(_) => ECDSA_P256_SHA256,
             #[cfg(feature = "ecdsa-p384")]
@@ -308,42 +224,6 @@ impl Identity {
         out: &mut [u8; MAX_SIG_LEN],
     ) -> Result<usize, TransportError> {
         match &self.key {
-            #[cfg(feature = "ml-dsa-65")]
-            SigningKey::MlDsa65(seed) => {
-                use ml_dsa::Signer;
-                let key = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa65>::from_seed(seed);
-                // Pure ML-DSA, deterministic mode, empty FIPS 204 context.
-                let sig = key
-                    .try_sign(msg)
-                    .map_err(|_| TransportError::internal("sign"))?;
-                let sig = sig.encode();
-                out[..sig.len()].copy_from_slice(&sig);
-                Ok(sig.len())
-            }
-            #[cfg(feature = "ml-dsa-87")]
-            SigningKey::MlDsa87(seed) => {
-                use ml_dsa::Signer;
-                let key = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa87>::from_seed(seed);
-                // Pure ML-DSA, deterministic mode, empty FIPS 204 context.
-                let sig = key
-                    .try_sign(msg)
-                    .map_err(|_| TransportError::internal("sign"))?;
-                let sig = sig.encode();
-                out[..sig.len()].copy_from_slice(&sig);
-                Ok(sig.len())
-            }
-            #[cfg(feature = "ml-dsa-44")]
-            SigningKey::MlDsa44(seed) => {
-                use ml_dsa::Signer;
-                let key = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(seed);
-                // Pure ML-DSA, deterministic mode, empty FIPS 204 context.
-                let sig = key
-                    .try_sign(msg)
-                    .map_err(|_| TransportError::internal("sign"))?;
-                let sig = sig.encode();
-                out[..sig.len()].copy_from_slice(&sig);
-                Ok(sig.len())
-            }
             #[cfg(feature = "ecdsa-p256")]
             SigningKey::P256(key) => {
                 use p256::ecdsa::signature::Signer;
@@ -381,16 +261,7 @@ impl Identity {
 }
 
 /// A validated peer key taken from its Certificate message.
-#[allow(clippy::large_enum_variant)]
 pub(crate) enum PeerKey {
-    // All fixed-length public key encodings are valid for ML-DSA-44.
-    // Defer matrix expansion to CertificateVerify to keep Tls small.
-    #[cfg(feature = "ml-dsa-65")]
-    MlDsa65(ml_dsa::EncodedVerifyingKey<ml_dsa::MlDsa65>),
-    #[cfg(feature = "ml-dsa-87")]
-    MlDsa87(ml_dsa::EncodedVerifyingKey<ml_dsa::MlDsa87>),
-    #[cfg(feature = "ml-dsa-44")]
-    MlDsa44(ml_dsa::EncodedVerifyingKey<ml_dsa::MlDsa44>),
     #[cfg(feature = "ecdsa-p256")]
     P256(p256::ecdsa::VerifyingKey),
     #[cfg(feature = "ecdsa-p384")]
@@ -417,24 +288,6 @@ impl PeerKey {
         let spki = SubjectPublicKeyInfoRef::from_der(spki).map_err(|_| unsupported())?;
         let key = spki.subject_public_key.as_bytes().ok_or_else(unsupported)?;
         let algorithm = spki.algorithm;
-        #[cfg(feature = "ml-dsa-65")]
-        if algorithm == parameterless_algorithm(ML_DSA_65_OID)
-            && let Ok(key) = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa65>::try_from(key)
-        {
-            return Ok(Self::MlDsa65(key));
-        }
-        #[cfg(feature = "ml-dsa-87")]
-        if algorithm == parameterless_algorithm(ML_DSA_87_OID)
-            && let Ok(key) = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa87>::try_from(key)
-        {
-            return Ok(Self::MlDsa87(key));
-        }
-        #[cfg(feature = "ml-dsa-44")]
-        if algorithm == parameterless_algorithm(ML_DSA_44_OID)
-            && let Ok(key) = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa44>::try_from(key)
-        {
-            return Ok(Self::MlDsa44(key));
-        }
         #[cfg(feature = "ecdsa-p256")]
         if algorithm == ec_algorithm(&P256_CURVE) && key.len() == 65 {
             return p256::ecdsa::VerifyingKey::from_sec1_bytes(key)
@@ -461,12 +314,6 @@ impl PeerKey {
     /// The only SignatureScheme this key may use.
     pub(crate) fn scheme(&self) -> u16 {
         match self {
-            #[cfg(feature = "ml-dsa-65")]
-            Self::MlDsa65(_) => ML_DSA_65,
-            #[cfg(feature = "ml-dsa-87")]
-            Self::MlDsa87(_) => ML_DSA_87,
-            #[cfg(feature = "ml-dsa-44")]
-            Self::MlDsa44(_) => ML_DSA_44,
             #[cfg(feature = "ecdsa-p256")]
             Self::P256(_) => ECDSA_P256_SHA256,
             #[cfg(feature = "ecdsa-p384")]
@@ -480,30 +327,6 @@ impl PeerKey {
     pub(crate) fn verify(&self, msg: &[u8], sig: &[u8]) -> Result<(), TransportError> {
         let failed = || TransportError::tls(alert::DECRYPT_ERROR, "tls: CertificateVerify failed");
         match self {
-            #[cfg(feature = "ml-dsa-65")]
-            Self::MlDsa65(key) => {
-                use ml_dsa::Verifier;
-                let sig = ml_dsa::Signature::<ml_dsa::MlDsa65>::try_from(sig)
-                    .map_err(|_| TransportError::tls(alert::DECODE_ERROR, "tls: bad sig"))?;
-                let key = ml_dsa::VerifyingKey::<ml_dsa::MlDsa65>::decode(key);
-                key.verify(msg, &sig).map_err(|_| failed())
-            }
-            #[cfg(feature = "ml-dsa-87")]
-            Self::MlDsa87(key) => {
-                use ml_dsa::Verifier;
-                let sig = ml_dsa::Signature::<ml_dsa::MlDsa87>::try_from(sig)
-                    .map_err(|_| TransportError::tls(alert::DECODE_ERROR, "tls: bad sig"))?;
-                let key = ml_dsa::VerifyingKey::<ml_dsa::MlDsa87>::decode(key);
-                key.verify(msg, &sig).map_err(|_| failed())
-            }
-            #[cfg(feature = "ml-dsa-44")]
-            Self::MlDsa44(key) => {
-                use ml_dsa::Verifier;
-                let sig = ml_dsa::Signature::<ml_dsa::MlDsa44>::try_from(sig)
-                    .map_err(|_| TransportError::tls(alert::DECODE_ERROR, "tls: bad sig"))?;
-                let key = ml_dsa::VerifyingKey::<ml_dsa::MlDsa44>::decode(key);
-                key.verify(msg, &sig).map_err(|_| failed())
-            }
             #[cfg(feature = "ecdsa-p256")]
             Self::P256(key) => {
                 use p256::ecdsa::signature::Verifier;
@@ -543,7 +366,7 @@ pub(crate) extern crate std;
 
 #[cfg(test)]
 pub(crate) fn test_identities(byte: u8) -> std::vec::Vec<Identity> {
-    #[cfg(any(feature = "ecdsa-p256", feature = "ed25519", ml_dsa))]
+    #[cfg(any(feature = "ecdsa-p256", feature = "ed25519"))]
     let secret = [byte; 32];
     std::vec![
         #[cfg(feature = "ecdsa-p256")]
@@ -552,12 +375,6 @@ pub(crate) fn test_identities(byte: u8) -> std::vec::Vec<Identity> {
         Identity::from_p384_secret(&[byte; 48]).unwrap(),
         #[cfg(feature = "ed25519")]
         Identity::from_ed25519_secret(&secret),
-        #[cfg(feature = "ml-dsa-44")]
-        Identity::from_ml_dsa_44_seed(&secret),
-        #[cfg(feature = "ml-dsa-65")]
-        Identity::from_ml_dsa_65_seed(&secret),
-        #[cfg(feature = "ml-dsa-87")]
-        Identity::from_ml_dsa_87_seed(&secret),
     ]
 }
 
@@ -663,25 +480,9 @@ mod tests {
         assert!(peer.verify(b"transcripT", &sig).is_err());
     }
 
-    // OpenSSL 3.5.5: RFC 9881 seed-only PKCS#8 ([7; 32]), pure ML-DSA-44,
-    // message b"transcript", empty context. Independently generated fixture.
-    #[cfg(feature = "ml-dsa-44")]
+    // ML-DSA is not supported; an id-ML-DSA-44 SPKI (RFC 9881) is refused.
     #[test]
-    fn ml_dsa_44_openssl_vector() {
-        let id = Identity::from_ml_dsa_44_seed(&[7; 32]);
-        assert_eq!(
-            hex::encode(id.spki_sha256()),
-            "3dd001c79c2c44603705fe62265caea3905da0a1b84d400561492377835ddd12"
-        );
-        let sig = hex::decode(include_str!("testdata/ml-dsa-44-openssl.hex").trim()).unwrap();
-        let peer = PeerKey::from_spki(id.spki_der()).ok().unwrap();
-        peer.verify(b"transcript", &sig).unwrap();
-        assert!(peer.verify(b"transcripT", &sig).is_err());
-    }
-
-    #[cfg(not(feature = "ml-dsa-44"))]
-    #[test]
-    fn ml_dsa_44_spki_unsupported_without_feature() {
+    fn ml_dsa_44_spki_unsupported() {
         let mut spki = hex::decode("30820532300b06096086480165030403110382052100").unwrap();
         spki.extend_from_slice(&[0; 1312]);
         let err = PeerKey::from_spki(&spki).err().unwrap();
@@ -697,47 +498,6 @@ mod tests {
             let mut sig = [0u8; MAX_SIG_LEN];
             let n = id.sign(b"transcript", &mut sig).unwrap();
             key.verify(b"transcript", &sig[..n]).unwrap();
-            #[cfg(ml_dsa)]
-            {
-                // Fixed wire constants are independent of the implementation's metadata.
-                let wire: Option<(u16, usize, usize, &str)> = match &id.key {
-                    #[cfg(feature = "ml-dsa-44")]
-                    SigningKey::MlDsa44(_) => Some((
-                        0x0904,
-                        1334,
-                        2420,
-                        "30820532300b06096086480165030403110382052100",
-                    )),
-                    #[cfg(feature = "ml-dsa-65")]
-                    SigningKey::MlDsa65(_) => Some((
-                        0x0905,
-                        1974,
-                        3309,
-                        "308207b2300b0609608648016503040312038207a100",
-                    )),
-                    #[cfg(feature = "ml-dsa-87")]
-                    SigningKey::MlDsa87(_) => Some((
-                        0x0906,
-                        2614,
-                        4627,
-                        "30820a32300b060960864801650304031303820a2100",
-                    )),
-                    #[cfg(classical_signature)]
-                    _ => None,
-                };
-                if let Some((scheme, spki_len, sig_len, prefix)) = wire {
-                    assert_eq!(id.scheme(), scheme);
-                    assert_eq!(id.spki_der().len(), spki_len);
-                    assert_eq!(n, sig_len);
-                    assert_eq!(&id.spki_der()[..22], &hex::decode(prefix).unwrap());
-                }
-            }
-            #[cfg(feature = "ml-dsa-44")]
-            if id.scheme() == 0x0904 {
-                let other = Identity::from_ml_dsa_44_seed(&[8; 32]);
-                let wrong = PeerKey::from_spki(other.spki_der()).ok().unwrap();
-                assert!(wrong.verify(b"transcript", &sig[..n]).is_err());
-            }
             let err = key.verify(b"transcripT", &sig[..n]).unwrap_err();
             assert_eq!(err.code, alert_code(alert::DECRYPT_ERROR));
             sig[n - 1] ^= 1;
@@ -882,26 +642,6 @@ mod spki_encoding_tests {
         0x03, 0x21, 0x00, // BIT STRING, 33 content bytes: unused-bit count 0, then the key
     ];
 
-    #[cfg(feature = "ml-dsa-44")]
-    const ML_DSA_44_SPKI_PREFIX: [u8; 22] = [
-        0x30, 0x82, 0x05, 0x32, // SEQUENCE, 1330 content bytes
-        0x30, 0x0b, // AlgorithmIdentifier
-        0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11, 0x03, 0x82, 0x05, 0x21,
-        0x00, // BIT STRING, 1313 bytes, zero unused bits
-    ];
-
-    #[cfg(feature = "ml-dsa-65")]
-    const ML_DSA_65_SPKI_PREFIX: [u8; 22] = [
-        0x30, 0x82, 0x07, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
-        0x03, 0x12, 0x03, 0x82, 0x07, 0xa1, 0x00,
-    ];
-
-    #[cfg(feature = "ml-dsa-87")]
-    const ML_DSA_87_SPKI_PREFIX: [u8; 22] = [
-        0x30, 0x82, 0x0a, 0x32, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
-        0x03, 0x13, 0x03, 0x82, 0x0a, 0x21, 0x00,
-    ];
-
     #[test]
     fn identity_encodings_preserve_existing_pin_format() {
         for id in test_identities(7) {
@@ -912,12 +652,6 @@ mod spki_encoding_tests {
                 ECDSA_P384_SHA384 => (&P384_SPKI_PREFIX, 97),
                 #[cfg(feature = "ed25519")]
                 ED25519 => (&ED25519_SPKI_PREFIX, 32),
-                #[cfg(feature = "ml-dsa-44")]
-                ML_DSA_44 => (&ML_DSA_44_SPKI_PREFIX, 1312),
-                #[cfg(feature = "ml-dsa-65")]
-                ML_DSA_65 => (&ML_DSA_65_SPKI_PREFIX, 1952),
-                #[cfg(feature = "ml-dsa-87")]
-                ML_DSA_87 => (&ML_DSA_87_SPKI_PREFIX, 2592),
                 _ => panic!("unknown signature scheme"),
             };
             assert_eq!(id.spki_der().len(), prefix.len() + len);

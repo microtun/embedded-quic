@@ -1,0 +1,4 @@
+[env]
+# Large fixed-capacity QUIC connections require additional
+# stack space during host-side debug test construction.
+RUST_MIN_STACK = "16777216"

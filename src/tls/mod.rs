@@ -7,7 +7,7 @@
 //! SecP384r1MLKEM1024, and
 //! standalone ML-KEM-768/1024 (`ml-kem-768`, `ml-kem-1024`);
 //! ECDSA P-256 (`ecdsa-p256`), ECDSA P-384 (`ecdsa-p384`),
-//! Ed25519 (`ed25519`), and ML-DSA-44/65/87
+//! and Ed25519 (`ed25519`)
 //! signatures over raw public keys (RFC 7250) for server and optional client
 //! authentication, ALPN, QUIC transport parameters.
 //! Raw public key negotiation follows [RFC 7250 §4](https://www.rfc-editor.org/rfc/rfc7250#section-4).
