@@ -92,16 +92,6 @@ All memory is set by the const generics on `Connection<'a, S, B, P, D>`:
 
 Choose them from your bandwidth-delay product. Each stream moves at most `B` bytes per round trip, the connection at most `S × B`, and no more than `P − 16` packets are in flight at once. With the defaults, one stream carries about 20 KB/s over a 100 ms link. The default `P` alone caps the flight at 32 × 1200 bytes, about 3 Mbit/s at 100 ms, whatever the congestion window; to let a larger window carry traffic, raise `S × B` and `P − 16` to cover your bandwidth-delay product.
 
-`size_of::<Connection>()`, measured on x86-64:
-
-| `<S, B, P>` | Default features | Classical only (P-256) |
-|-------------------|---------:|---------:|
-| `<1, 1024, 24>` | 30 KiB | 21 KiB |
-| `<4, 2048, 48>` (default) | 50 KiB | 40 KiB |
-| `<4, 8192, 64>` | 100 KiB | 90 KiB |
-
-The handshake needs extra stack on top of this, most of all for ML-KEM and ML-DSA. Measure it on your target.
-
 ## Features
 
 Enable any combination, as long as there is at least one key exchange, one signature scheme and one cipher. Defaults are in **bold**.
