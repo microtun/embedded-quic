@@ -22,7 +22,7 @@ mod config;
 mod connection;
 mod crypto;
 mod datagram;
-pub mod endpoint;
+mod endpoint;
 mod entropy;
 mod frame;
 mod packet;

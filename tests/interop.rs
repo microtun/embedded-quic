@@ -1017,140 +1017,141 @@ fn server_lossy() {
 // ---------------------------------------------------------------------------
 // several quinn clients -> our Endpoint (array-backed and heap-backed)
 
-fn endpoint_test<
-    St: embedded_quic::endpoint::SlotStore<'static, SocketAddr, 4, 2048> + Send + 'static,
->(
-    store: St,
-    clients: usize,
-    retry: bool,
-) {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let skey = TestKey::new();
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let addr = sock.local_addr().unwrap();
-    let cfg = {
-        let alpn: &'static [&'static [u8]] = leak([ALPN]);
-        let mut c = Config::new(alpn);
-        c.identity = Some(skey.id);
-        leak(c)
-    };
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop2 = stop.clone();
-    let server = std::thread::spawn(move || {
-        let mut ep: Endpoint<'static, SocketAddr, St> = Endpoint::new(cfg, store);
+// A macro rather than a generic function: the store trait `Endpoint` is
+// generic over is private to the crate, so each call names a concrete store.
+macro_rules! endpoint_test {
+    ($store:expr, $clients:expr, $retry:expr $(,)?) => {{
+        let store = $store;
+        let clients: usize = $clients;
+        let retry: bool = $retry;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let skey = TestKey::new();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = sock.local_addr().unwrap();
+        let cfg = {
+            let alpn: &'static [&'static [u8]] = leak([ALPN]);
+            let mut c = Config::new(alpn);
+            c.identity = Some(skey.id);
+            leak(c)
+        };
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let server = std::thread::spawn(move || {
+            let mut ep: Endpoint<'static, SocketAddr, _> = Endpoint::new(cfg, store);
+            if retry {
+                let mut key = [0u8; 32];
+                rng(&mut key);
+                ep.set_retry(Some(embedded_quic::RetryTokens::new(key)));
+            }
+            let mut retries = 0;
+            let start = std::time::Instant::now();
+            let now = || Instant::from_micros(start.elapsed().as_micros() as u64);
+            let mut buf = [0u8; 2048];
+            let mut reply = [0u8; 128];
+            let mut accepted = 0;
+            let mut closed = 0;
+            let mut streams: Vec<(ConnHandle, StreamId, Vec<u8>, bool)> = vec![];
+            while !stop2.load(Ordering::Relaxed) {
+                while let Some((to, n)) = ep.poll_transmit(now(), &mut buf) {
+                    sock.send_to(&buf[..n], to).unwrap();
+                }
+                let wait = ep
+                    .poll_timeout()
+                    .map(|t| t.as_micros().saturating_sub(now().as_micros()))
+                    .unwrap_or(20_000);
+                sock.set_read_timeout(Some(Duration::from_micros(wait.clamp(200, 20_000))))
+                    .unwrap();
+                if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                    match ep.handle_datagram(now(), from, &mut buf[..n], &mut reply, rng) {
+                        Handled::Accepted(_) => accepted += 1,
+                        Handled::Reply(n) => {
+                            retries += 1;
+                            sock.send_to(&reply[..n], from).unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+                ep.handle_timeout(now());
+                while let Some((h, e)) = ep.poll_event() {
+                    match e {
+                        Event::StreamOpened(id) => streams.push((h, id, vec![], false)),
+                        Event::Closed(_) => closed += 1,
+                        _ => {}
+                    }
+                }
+                for (h, id, data, done) in streams.iter_mut() {
+                    if *done {
+                        continue;
+                    }
+                    let Some(c) = ep.connection(*h) else { continue };
+                    let mut b = [0u8; 1024];
+                    while let Ok((n, fin)) = c.stream_read(*id, &mut b) {
+                        data.extend_from_slice(&b[..n]);
+                        if fin {
+                            data.reverse();
+                            c.stream_write(*id, data, true).unwrap();
+                            *done = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            (accepted, closed, ep.handles().count(), retries)
+        });
+        let qc = quinn_client_config(&skey, None);
+        rt.block_on(async move {
+            let mut tasks = vec![];
+            for k in 0..clients {
+                let qc = qc.clone();
+                tasks.push(tokio::spawn(async move {
+                    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+                    ep.set_default_client_config(qc);
+                    let conn = ep
+                        .connect(addr, "localhost")
+                        .unwrap()
+                        .await
+                        .expect("connect");
+                    let (mut s, mut r) = conn.open_bi().await.unwrap();
+                    let msg = format!("hello from client {k}").into_bytes();
+                    s.write_all(&msg).await.unwrap();
+                    s.finish().unwrap();
+                    let back = r.read_to_end(1000).await.unwrap();
+                    let mut expect = msg.clone();
+                    expect.reverse();
+                    assert_eq!(back, expect);
+                    conn.close(0u32.into(), b"");
+                    ep.wait_idle().await;
+                }));
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        stop.store(true, Ordering::Relaxed);
+        let (accepted, closed, live, retries) = server.join().unwrap();
+        assert_eq!(accepted, clients);
+        assert_eq!(closed, clients);
         if retry {
-            let mut key = [0u8; 32];
-            rng(&mut key);
-            ep.set_retry(Some(embedded_quic::RetryTokens::new(key)));
+            // Every client must have gone through a Retry first. The stateless
+            // server answers each datagram of a client's first flight, and an
+            // large ClientHello can span several; clients ignore later Retries.
+            // rustls sends one initial share (plus a possible classical component).
+            let per_client = 3;
+            assert!(
+                (clients..=clients * per_client).contains(&retries),
+                "retries={retries}"
+            );
+        } else {
+            assert_eq!(retries, 0);
         }
-        let mut retries = 0;
-        let start = std::time::Instant::now();
-        let now = || Instant::from_micros(start.elapsed().as_micros() as u64);
-        let mut buf = [0u8; 2048];
-        let mut reply = [0u8; 128];
-        let mut accepted = 0;
-        let mut closed = 0;
-        let mut streams: Vec<(ConnHandle, StreamId, Vec<u8>, bool)> = vec![];
-        while !stop2.load(Ordering::Relaxed) {
-            while let Some((to, n)) = ep.poll_transmit(now(), &mut buf) {
-                sock.send_to(&buf[..n], to).unwrap();
-            }
-            let wait = ep
-                .poll_timeout()
-                .map(|t| t.as_micros().saturating_sub(now().as_micros()))
-                .unwrap_or(20_000);
-            sock.set_read_timeout(Some(Duration::from_micros(wait.clamp(200, 20_000))))
-                .unwrap();
-            if let Ok((n, from)) = sock.recv_from(&mut buf) {
-                match ep.handle_datagram(now(), from, &mut buf[..n], &mut reply, rng) {
-                    Handled::Accepted(_) => accepted += 1,
-                    Handled::Reply(n) => {
-                        retries += 1;
-                        sock.send_to(&reply[..n], from).unwrap();
-                    }
-                    _ => {}
-                }
-            }
-            ep.handle_timeout(now());
-            while let Some((h, e)) = ep.poll_event() {
-                match e {
-                    Event::StreamOpened(id) => streams.push((h, id, vec![], false)),
-                    Event::Closed(_) => closed += 1,
-                    _ => {}
-                }
-            }
-            for (h, id, data, done) in streams.iter_mut() {
-                if *done {
-                    continue;
-                }
-                let Some(c) = ep.connection(*h) else { continue };
-                let mut b = [0u8; 1024];
-                while let Ok((n, fin)) = c.stream_read(*id, &mut b) {
-                    data.extend_from_slice(&b[..n]);
-                    if fin {
-                        data.reverse();
-                        c.stream_write(*id, data, true).unwrap();
-                        *done = true;
-                        break;
-                    }
-                }
-            }
-        }
-        (accepted, closed, ep.handles().count(), retries)
-    });
-    let qc = quinn_client_config(&skey, None);
-    rt.block_on(async move {
-        let mut tasks = vec![];
-        for k in 0..clients {
-            let qc = qc.clone();
-            tasks.push(tokio::spawn(async move {
-                let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-                ep.set_default_client_config(qc);
-                let conn = ep
-                    .connect(addr, "localhost")
-                    .unwrap()
-                    .await
-                    .expect("connect");
-                let (mut s, mut r) = conn.open_bi().await.unwrap();
-                let msg = format!("hello from client {k}").into_bytes();
-                s.write_all(&msg).await.unwrap();
-                s.finish().unwrap();
-                let back = r.read_to_end(1000).await.unwrap();
-                let mut expect = msg.clone();
-                expect.reverse();
-                assert_eq!(back, expect);
-                conn.close(0u32.into(), b"");
-                ep.wait_idle().await;
-            }));
-        }
-        for t in tasks {
-            t.await.unwrap();
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    });
-    stop.store(true, Ordering::Relaxed);
-    let (accepted, closed, live, retries) = server.join().unwrap();
-    assert_eq!(accepted, clients);
-    assert_eq!(closed, clients);
-    if retry {
-        // Every client must have gone through a Retry first. The stateless
-        // server answers each datagram of a client's first flight, and an
-        // large ClientHello can span several; clients ignore later Retries.
-        // rustls sends one initial share (plus a possible classical component).
-        let per_client = 3;
-        assert!(
-            (clients..=clients * per_client).contains(&retries),
-            "retries={retries}"
-        );
-    } else {
-        assert_eq!(retries, 0);
-    }
-    eprintln!("endpoint: accepted={accepted} closed={closed} live={live} retries={retries}");
+        eprintln!("endpoint: accepted={accepted} closed={closed} live={live} retries={retries}");
+    }};
 }
 
 #[test]
 fn endpoint_array_store() {
-    endpoint_test(
+    endpoint_test!(
         ArrayStore::<'static, SocketAddr, 3, 4, 2048>::new(),
         3,
         false,
@@ -1159,7 +1160,7 @@ fn endpoint_array_store() {
 
 #[test]
 fn endpoint_with_retry() {
-    endpoint_test(
+    endpoint_test!(
         ArrayStore::<'static, SocketAddr, 3, 4, 2048>::new(),
         3,
         true,
@@ -1169,7 +1170,7 @@ fn endpoint_with_retry() {
 #[cfg(feature = "alloc")]
 #[test]
 fn endpoint_heap_store() {
-    endpoint_test(HeapStore::<'static, SocketAddr, 4, 2048>::new(8), 5, false);
+    endpoint_test!(HeapStore::<'static, SocketAddr, 4, 2048>::new(8), 5, false);
 }
 
 // ---------------------------------------------------------------------------

@@ -16,9 +16,7 @@ mod retry;
 mod routing;
 mod store;
 
-pub use retry::{
-    MAX_RETRY_PACKET_LEN, MAX_RETRY_TOKEN_LEN, RETRY_TOKEN_LIFETIME_MS, RetryTokens, TokenCheck,
-};
+pub use retry::{RetryTokens, TokenCheck};
 pub use routing::{Route, peek, write_version_negotiation};
 #[cfg(feature = "alloc")]
 pub use store::HeapStore;
@@ -163,6 +161,8 @@ const ADMISSION_WINDOW_US: u64 = 1_000_000;
 /// Default cap on stateless Retry packets per one-second window; see
 /// [`Endpoint::set_retry_limit`].
 pub const DEFAULT_RETRIES_PER_SECOND: u32 = 128;
+// Public docs give this value as a number, since the constant is not exported.
+const _: () = assert!(DEFAULT_RETRIES_PER_SECOND == 128);
 
 /// Global fixed-window budget for stateless Retry replies.
 #[derive(Clone, Copy, Debug)]
@@ -293,7 +293,7 @@ where
     }
 
     /// Cap the stateless Retry packets sent per one-second fixed window
-    /// (default [`DEFAULT_RETRIES_PER_SECOND`]). Each Retry costs an RNG draw,
+    /// (default 128). Each Retry costs an RNG draw,
     /// an HMAC and an AEAD tag; past the cap, tokenless Initials are dropped
     /// before any of that work. The budget is global, not per address, since
     /// a token-less Initial's source address is unauthenticated. It is
@@ -407,8 +407,7 @@ where
     }
 
     /// Route a received datagram. `reply` receives a Version Negotiation or
-    /// Retry packet when needed (give it at least [`MAX_RETRY_PACKET_LEN`]
-    /// bytes; Version Negotiation needs at most 529). `rng` is used only for
+    /// Retry packet when needed (give it at least 97 bytes; Version Negotiation needs at most 529). `rng` is used only for
     /// a new connection or a Retry; if it fails, the datagram is dropped.
     pub fn handle_datagram<R: FillResult>(
         &mut self,

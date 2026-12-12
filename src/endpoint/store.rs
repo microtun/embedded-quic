@@ -110,9 +110,8 @@ impl<'a, A, const N: usize, const S: usize, const B: usize, const P: usize, cons
 
 /// Connections allocated on demand, up to `max` at once (requires `alloc`).
 ///
-/// Allocation is fallible: if the allocator cannot provide a slot,
-/// [`insert`](SlotStore::insert) returns `None` (the endpoint drops the
-/// datagram) instead of aborting. Construction can require an intermediate
+/// Allocation is fallible: if the allocator cannot provide a slot, the
+/// endpoint drops the datagram instead of aborting. Construction can require an intermediate
 /// stack allocation depending on optimization.
 #[cfg(feature = "alloc")]
 pub struct HeapStore<'a, A, const S: usize, const B: usize, const P: usize = 48, const D: usize = 0>

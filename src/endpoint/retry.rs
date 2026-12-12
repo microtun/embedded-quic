@@ -38,6 +38,8 @@ pub const MAX_RETRY_TOKEN_LEN: usize = TOKEN_PREFIX_LEN + MAX_CID_LEN + TOKEN_MA
 /// Longest Retry packet we write (so a reply buffer of this size always suffices).
 pub const MAX_RETRY_PACKET_LEN: usize =
     1 + 4 + 1 + MAX_CID_LEN + 1 + LOCAL_CID_LEN + MAX_RETRY_TOKEN_LEN + crypto::TAG_LEN;
+// Public docs give this size as a number, since the constant is not exported.
+const _: () = assert!(MAX_RETRY_PACKET_LEN == 97);
 
 /// Result of checking the token in a client Initial.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +105,7 @@ impl RetryTokens {
     /// Write a Retry packet answering the client Initial `datagram` from
     /// `from`, with `retry_scid` (random) as its Source Connection ID.
     /// Returns its length, or `None` if `datagram` is not a supported Initial or
-    /// `out` is shorter than [`MAX_RETRY_PACKET_LEN`].
+    /// `out` is shorter than 97 bytes.
     pub fn write_retry<A: Hash>(
         &self,
         now: Instant,

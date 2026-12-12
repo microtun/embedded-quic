@@ -9,7 +9,6 @@
 
 mod common;
 use common::*;
-use embedded_quic::endpoint::SlotStore;
 use embedded_quic::*;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -88,24 +87,6 @@ fn configs() -> (&'static Config<'static>, &'static Config<'static>) {
 }
 
 #[test]
-fn heap_store_insert_fails_softly() {
-    let mut store = HeapStore::<u8, 1, 64>::new(2);
-    // Growing the slot table fails.
-    let (slot, failed) = failing(1, || store.insert());
-    assert_eq!(slot, None);
-    assert!(failed > 0);
-    assert_eq!(store.len(), 0);
-    // The table has room, but the slot itself cannot be allocated.
-    let i = store.insert().unwrap();
-    store.remove(i);
-    assert_eq!(store.len(), 0);
-    let (slot, failed) = failing(1, || store.insert());
-    assert_eq!(slot, None);
-    assert!(failed > 0);
-    assert_eq!(store.insert(), Some(0));
-}
-
-#[test]
 fn endpoint_drops_initial_when_no_slot_can_be_allocated() {
     let (cc, sc) = configs();
     let mut client = Box::new(Connection::<1, 2048>::new());
@@ -113,7 +94,7 @@ fn endpoint_drops_initial_when_no_slot_can_be_allocated() {
     let mut first = [0u8; 1500];
     let n = client.poll_transmit(Instant(0), &mut first).unwrap();
     let mut ep = Endpoint::<u8, _, 1, 2048>::new(sc, HeapStore::<u8, 1, 2048>::new(1));
-    let mut reply = [0u8; endpoint::MAX_RETRY_PACKET_LEN];
+    let mut reply = [0u8; 128];
     let mut d = first;
     let (outcome, failed) = failing(1, || {
         ep.handle_datagram(Instant(0), 1, &mut d[..n], &mut reply, |b: &mut [u8]| {
@@ -128,6 +109,45 @@ fn endpoint_drops_initial_when_no_slot_can_be_allocated() {
         ep.handle_datagram(Instant(0), 1, &mut d[..n], &mut reply, rng),
         Handled::Accepted(_)
     ));
+}
+
+#[test]
+fn endpoint_drops_initial_when_freed_slot_cannot_be_reallocated() {
+    let (cc, sc) = configs();
+    let mut client = Box::new(Connection::<1, 2048>::new());
+    client.connect(cc, Instant(0), rng).unwrap();
+    let mut first = [0u8; 1500];
+    let n = client.poll_transmit(Instant(0), &mut first).unwrap();
+    let mut ep = Endpoint::<u8, _, 1, 2048>::new(sc, HeapStore::<u8, 1, 2048>::new(1));
+    let mut reply = [0u8; 128];
+    // An Initial that fails authentication takes a slot and gives it back,
+    // so the slot table keeps its capacity but holds no slot.
+    let mut bad = first;
+    bad[n / 2] ^= 1;
+    assert_eq!(
+        ep.handle_datagram(Instant(0), 1, &mut bad[..n], &mut reply, rng),
+        Handled::Dropped
+    );
+    assert_eq!(ep.drops().accept_failed, 1);
+    assert_eq!(ep.handles().count(), 0);
+    // Only the slot itself must be allocated now, and that fails.
+    let mut d = first;
+    let (outcome, failed) = failing(1, || {
+        ep.handle_datagram(Instant(0), 1, &mut d[..n], &mut reply, |b: &mut [u8]| {
+            b.fill(8)
+        })
+    });
+    assert_eq!(outcome, Handled::Dropped);
+    assert!(failed > 0);
+    assert_eq!(ep.drops().admission_refused, 1);
+    assert_eq!(ep.handles().count(), 0);
+    // With the allocator back, the same Initial is accepted.
+    let mut d = first;
+    assert!(matches!(
+        ep.handle_datagram(Instant(0), 1, &mut d[..n], &mut reply, rng),
+        Handled::Accepted(_)
+    ));
+    assert_eq!(ep.handles().count(), 1);
 }
 
 #[test]
