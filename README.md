@@ -12,7 +12,7 @@ No heap, no `unsafe`, no I/O.
 
 ```toml
 [dependencies]
-embedded-quic = "0.3"
+embedded-quic = "0.4"
 ```
 
 A client is one loop. Feed it datagrams, fire its timer, handle events, and send what it produces:
