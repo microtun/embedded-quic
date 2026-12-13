@@ -1,0 +1,9 @@
+[package]
+name = "embedded-quic-perf-build-settings"
+version = "0.1.0"
+edition = "2024"
+description = "Build-script half of the embedded-quic-perf firmware: turns EQP_* variables into constants"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]

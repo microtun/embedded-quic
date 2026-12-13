@@ -1,0 +1,26 @@
+[package]
+name = "embedded-quic-perf-common"
+version = "0.1.0"
+edition = "2024"
+description = "Board-independent half of the embedded-quic-perf server firmware"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Not a member of the firmware workspaces: each keeps its own target,
+# dependency features and profiles.
+[workspace]
+
+[dependencies]
+# Whether to use `alloc` is each firmware's choice.
+embedded-quic = { path = "../.." }
+
+# Firmware only. The host build pulls in none of these. Chip-specific features
+# (time driver, executor platform) are also left to each firmware.
+[target.'cfg(target_os = "none")'.dependencies]
+embedded-quic = { path = "../..", features = ["defmt"] }
+embassy-executor = { version = "0.10", features = ["defmt"] }
+embassy-time = { version = "0.5", features = ["defmt"] }
+embassy-net = { version = "0.9", features = ["defmt", "udp", "proto-ipv4", "medium-ethernet"] }
+embassy-futures = "0.1"
+defmt = "1"
+static_cell = "2"

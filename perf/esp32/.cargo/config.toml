@@ -1,0 +1,14 @@
+[build]
+target = "riscv32imc-unknown-none-elf"
+
+[target.riscv32imc-unknown-none-elf]
+runner = "espflash flash --monitor --log-format defmt"
+rustflags = [
+  "-C", "link-arg=-Tlinkall.x",
+  "-C", "link-arg=-Tdefmt.x",
+  "-C", "force-frame-pointers",
+]
+
+[env]
+DEFMT_LOG = "info"
+ESP_HAL_CONFIG_USE_RWTEXT_LD_HOOK = "true"

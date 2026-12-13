@@ -1,0 +1,62 @@
+[package]
+name = "embedded-quic-perf-stm32"
+version = "0.1.0"
+edition = "2024"
+description = "embedded-quic-perf server for NUCLEO-H753ZI on Embassy and Ethernet"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Standalone firmware: keep its target, dependency features and profiles isolated.
+[workspace]
+
+[lib]
+# Build-time settings and capacities; target-independent.
+path = "src/lib.rs"
+
+[[bin]]
+name = "embedded-quic-perf-stm32"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+# Default algorithms (SecP384r1MLKEM1024, ECDSA P-384, ChaCha20-Poly1305)
+# match the host perf tool. No `alloc`: the connection is one fixed-size static and
+# there is no heap.
+embedded-quic = { path = "../.." }
+embedded-quic-perf-common = { path = "../common" }
+
+[build-dependencies]
+embedded-quic-perf-build-settings = { path = "../build-settings" }
+
+# Firmware only. The host build of the library pulls in none of these.
+[target.'cfg(target_os = "none")'.dependencies]
+embedded-quic = { path = "../..", features = ["defmt"] }
+embassy-stm32 = { version = "0.6", features = ["stm32h753zi", "memory-x", "time-driver-any", "exti", "defmt"] }
+embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "defmt"] }
+embassy-time = { version = "0.5", features = ["defmt", "defmt-timestamp-uptime", "tick-hz-1_000_000"] }
+embassy-net = { version = "0.9", features = ["defmt", "udp", "proto-ipv4", "medium-ethernet"] }
+cortex-m = { version = "0.7", features = ["critical-section-single-core", "inline-asm"] }
+# paint-stack: fill the stack with a marker at reset, so the firmware can
+# report its real high-water mark. set-sp: don't trust the debugger with SP.
+cortex-m-rt = { version = "0.7.7", features = ["paint-stack", "set-sp"] }
+critical-section = "1"
+defmt = "1"
+defmt-rtt = "1"
+panic-probe = { version = "1", features = ["print-defmt"] }
+static_cell = "2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+# Symbols for defmt and the debugger; they are not flashed.
+debug = 2
+
+# Debug builds of the post-quantum crypto are too slow and too deep in stack
+# to be useful on the board. Optimise dependencies even in dev builds.
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3

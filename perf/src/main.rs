@@ -30,7 +30,7 @@ use rand::{TryRng, rngs::SysRng};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 
-const ALPN: &[&[u8]] = &[b"embedded-quic-perf/2"];
+const ALPN: &[&[u8]] = &[b"embedded-quic-perf/1"];
 const MAX_STREAMS: u8 = 8;
 const MAX_SECONDS: u32 = 3600;
 /// How long past the requested duration a test may run before it is aborted.
@@ -54,13 +54,13 @@ const MAX_SEND_DATAGRAM: usize = 1500;
 const MIN_SLEEP: Duration = Duration::from_millis(1);
 
 const CONTROL: StreamId = StreamId(0);
-const REQUEST_MAGIC: &[u8] = b"EQP2";
+const REQUEST_MAGIC: &[u8] = b"EQP1";
 const REQUEST_LEN: usize = 12;
-const READY: &[u8] = b"RDY2";
-const REPORT_MAGIC: &[u8] = b"RES2";
+const READY: &[u8] = b"RDY1";
+const REPORT_MAGIC: &[u8] = b"RES1";
 /// Magic, microseconds, stream count; then one byte count per stream.
 const REPORT_HEADER_LEN: usize = 13;
-const ACK: &[u8] = b"ACK2";
+const ACK: &[u8] = b"ACK1";
 /// The whole control transcript fits in this, which is below the stream
 /// window, so control writes are never short.
 const MAX_CONTROL_LEN: usize = 128;
@@ -1153,6 +1153,34 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod vectors {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/protocol_v1.rs"
+        ));
+    }
+
+    #[test]
+    fn protocol_v1_matches_shared_vectors() {
+        assert_eq!(ALPN, &[vectors::ALPN]);
+        assert_eq!(READY, vectors::READY);
+        assert_eq!(ACK, vectors::ACK);
+        let request = Request {
+            seconds: 30,
+            streams: 4,
+            reverse: true,
+        };
+        assert_eq!(request.encode(), vectors::REQUEST);
+        assert_eq!(Request::decode(&vectors::REQUEST).unwrap(), request);
+        let report = Report::new(1_000_000, &[1024, 2048]);
+        assert_eq!(report.encode().as_slice(), &vectors::REPORT[..]);
+        assert_eq!(Report::decode(&vectors::REPORT, 2).unwrap(), report);
+        let pattern = Pattern::new();
+        for (stream, offset, bytes) in vectors::PAYLOAD {
+            assert_eq!(pattern.slice(stream, offset, bytes.len()), &bytes[..]);
+        }
+    }
 
     /// Byte `offset` of `stream`, computed directly rather than by slicing.
     fn byte(pattern: &Pattern, stream: usize, offset: u64) -> u8 {

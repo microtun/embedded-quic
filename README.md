@@ -96,14 +96,60 @@ Choose them from your bandwidth-delay product. Each stream moves at most `B` byt
 
 ## Performance
 
-The `perf/` tool in the repository measures goodput between two hosts. On loopback on a TUXEDO InfinityBook Pro 14 laptop (AMD Ryzen 7 8845HS, Linux), with one connection, 8 streams, host-sized buffers (`S`=18, `B`=256 KiB, `P`=1024) and the default features:
+Single-stream, 10-second transfers using NewReno congestion control.
 
-| Congestion control | Goodput | Loss | Overhead | Stream fairness |
-|---|---|---|---|---|
-| CUBIC | 1.53 Gbit/s | 0 % | 3.0 % | 1.0000 |
-| NewReno | 1.48 Gbit/s | 0 % | 3.0 % | 1.0000 |
+Reproduce the benchmarks using the [host perf tool](perf/README.md) and
+[NUCLEO-H753ZI benchmark firmware](perf/stm32/README.md) or
+[ESP32-C3 Wi-Fi benchmark firmware](perf/esp32/README.md).
 
-Not a bad result for a microcontroller-oriented QUIC implementation.
+### AMD Ryzen 7 8845HS (x86-64)
+
+Linux, UDP loopback, local sender
+(`S=18`, `B=262144`, `P=1024`).
+
+| Metric | Result |
+|---|---:|
+| Goodput | 1.724 Gbit/s |
+| Protocol efficiency | 96.98% |
+| CPU utilisation | 100% of one core |
+| Smoothed RTT | 0.373 ms |
+| Local packet loss | 0% |
+| Handshake duration | 82.54 ms |
+
+### ESP32-C3 (RISC-V RV32IMC, 160 MHz)
+
+2.4 GHz Wi-Fi SoftAP, heap-backed (`alloc`), local receiver
+(`S=3`, `B=12288`, `P=40`).
+
+| Metric | Result |
+|---|---:|
+| Goodput | 4.31 Mbit/s |
+| Protocol efficiency | 96.62% |
+| Smoothed RTT | 7.65 ms |
+| Local packet loss | 0% |(
+| Handshake duration | 872 ms |
+| First flight build time | 7.96 ms |
+| Heap in use after transfer (including Wi-Fi) | 131 KiB |
+
+One might not be impressed by 4.3 Mbit/s, but existing [crypto benchmarks](https://www.oryx-embedded.com/benchmark/espressif/crypto-esp32-c3.html) show that the ESP32-C3 is rather slow at cryptographic operations (even HW accelerated). 
+
+Classic HTTPS/TLS performance is similarly constrained.
+
+### STM32H753 (ARM Cortex-M7, 480 MHz)
+
+NUCLEO-H753ZI, Ethernet, heap-free, local receiver
+(`S=3`, `B=45056`, `P=80`).
+
+| Metric | Result |
+|---|---:|
+| Goodput | 19.2 Mbit/s |
+| Protocol efficiency | 97.01% |
+| CPU utilisation | 99% |
+| Smoothed RTT | 4.17 ms |
+| Local packet loss | 0% |
+| Handshake duration | 447 ms |
+| First flight build time | 1.85 ms |
+| Peak stack usage | 53 KiB |
 
 ## Features
 

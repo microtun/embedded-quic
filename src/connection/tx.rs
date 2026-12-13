@@ -542,11 +542,16 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                     self.recovery.pacing_credit = PACING_BURST;
                     self.recovery.pacing_at = None;
                 }
-                let delay = recovery::pacing_delay(
-                    total,
-                    self.recovery.rtt.smoothed,
-                    self.recovery.cc.window,
-                );
+                // A peer that stalls on handshake crypto inflates the smoothed
+                // RTT for dozens of samples. Only pacing follows the newest
+                // sample down; loss detection keeps the smoothed RTT.
+                let rtt = &self.recovery.rtt;
+                let pacing_rtt = if rtt.has_sample {
+                    rtt.smoothed.min(rtt.latest)
+                } else {
+                    rtt.smoothed
+                };
+                let delay = recovery::pacing_delay(total, pacing_rtt, self.recovery.cc.window);
                 self.recovery.pacing_at = Some(
                     self.recovery
                         .pacing_at

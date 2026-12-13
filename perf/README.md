@@ -1,95 +1,70 @@
 # embedded-quic-perf
 
-Measures the goodput of [`embedded-quic`](..) between two hosts over UDP.
+Measures `embedded-quic` stream goodput over UDP, iperf-style. The client runs on a host; the server runs on a host or a board:
+
+- [`stm32`](stm32/README.md): NUCLEO-H753ZI, Ethernet
+- [`esp32`](esp32/README.md): ESP32-C3, Wi-Fi
 
 ## Usage
 
-On the server:
+Run from the repository root. Inside a firmware directory, Cargo picks up that board's target.
 
 ```sh
-cargo run --release -- server
+# Server: prints its pin, serves one test, exits
+cargo run --locked --release --manifest-path perf/Cargo.toml -- server
+
+# Client
+cargo run --locked --release --manifest-path perf/Cargo.toml -- \
+    client 127.0.0.1:5201 --pin <hex>
 ```
 
-It listens on `0.0.0.0:5201`, prints a `Server pin:`, runs one test and exits. The pin changes on every start.
+The host server generates a new key, and so a new pin, on every run. Board servers keep running between tests.
 
-On the client, pass the server's address and that pin:
+| Client option | Default | |
+|---|---|---|
+| `--pin <hex>` | | Server's SHA-256 SPKI pin; required unless `--insecure` |
+| `--insecure` | | Accept any server key |
+| `-t`, `--time <s>` | 10 | Send duration, 1–3600 |
+| `-P`, `--parallel <n>` | 1 | Data streams, 1–8 |
+| `-R`, `--reverse` | | Server sends |
 
-```sh
-cargo run --release -- client 192.0.2.1:5201 --pin <hex>
-```
+| Server option | Default | |
+|---|---|---|
+| `-b`, `--bind <addr>` | `0.0.0.0:5201` | Listen address |
 
-Use `--insecure` instead of `--pin` to skip server authentication.
-
-```sh
-# 30 s download over 4 parallel streams, CUBIC on the sending side
-cargo run --release -- --congestion cubic server
-cargo run --release -- client 192.0.2.1:5201 --pin <hex> -R -P 4 -t 30
-```
-
-## Options
-
-| Option | Side | Default | |
-|---|---|---|---|
-| `-t, --time <s>` | client | 10 | Test duration (1–3600) |
-| `-P, --parallel <n>` | client | 1 | Parallel streams (1–8) |
-| `-R, --reverse` | client | off | Server sends, client receives |
-| `--pin <hex>` | client | | Server pin to verify |
-| `--insecure` | client | off | Don't verify the server |
-| `-b, --bind <addr>` | server | `0.0.0.0:5201` | Listen address |
-| `--congestion <cc>` | both | `new-reno` | `new-reno` or `cubic`; each side picks its own |
-| `--interval-ms <ms>` | both | 1000 | Progress report interval |
-| `--socket-buffer <bytes>` | both | 4 MiB | UDP socket buffer size |
-
-Global options (`--congestion`, `--interval-ms`, `--socket-buffer`) may go before or after the subcommand.
+| Common option | Default | |
+|---|---|---|
+| `--congestion <cc>` | `new-reno` | `new-reno` or `cubic`; affects the local sender only |
+| `--interval-ms <ms>` | 1000 | Progress interval, 1–60000 |
+| `--socket-buffer <bytes>` | 4194304 | Requested UDP socket buffer size, each way |
 
 ## Output
 
-```text
-forward (client -> server) | 4 stream(s) | 3 s | local sender
-[  queued]   0.000-  1.000 s   201328561 B   1610.621 Mbit/s  rtt=  0.754 ms cwnd=  5721865 B lost+0
-      queued:    619463512 bytes /    3.000 s =   1651.839 Mbit/s
-    receiver:    619463512 bytes /    3.003 s =   1650.432 Mbit/s
-    stream 0:    169156185 bytes /    3.003 s =    450.682 Mbit/s
-    stream 1:    150306264 bytes /    3.003 s =    400.460 Mbit/s
-    stream 2:    150184231 bytes /    3.003 s =    400.135 Mbit/s
-    stream 3:    149816832 bytes /    3.003 s =    399.156 Mbit/s
-    fairness: 0.9972 (Jain's index; 1 = equal shares, 1/4 = one stream got everything)
-  efficiency: 619463512 app bytes in 637991688 UDP payload bytes sent = 97.10 % (2.99 % overhead)
-        loss: 0 of 532246 packets sent (0.000 %)
-         cpu: 2.973 s user+sys over 3.003 s (99 % of one core) = 1667.1 Mbit per CPU-second
-```
+| Line | Meaning |
+|---|---|
+| `queued` | Bytes the sender handed to QUIC; not goodput |
+| `receiver` | **Goodput**: verified bytes, timed from the first byte to the last FIN |
+| `fairness` | Jain's index across streams, with `-P` > 1 |
+| `efficiency` | Application bytes / UDP payload bytes, handshake included |
+| `loss` | Packets this endpoint sent and declared lost; read it on the sender |
+| `cpu` | Process CPU time during the transfer (Unix only) |
 
-The `receiver` line is the result: the goodput, meaning bytes delivered to the receiving application divided by the time taken. Both sides print it. The `queued` line is what the sender handed to QUIC, so it can run ahead of goodput. With more than one stream, the `stream` lines split that goodput by stream over the same interval, and `fairness` is Jain's index over those shares: (Σx)² / (n·Σx²), which is 1 when every stream got the same and 1/n when one stream got everything. Progress lines show, per interval, goodput on the receiver (`[received]`) or the queued rate on the sender (`[  queued]`), along with RTT, congestion window and packets lost.
+The receiver checks every payload byte, and the sender checks the receiver's per-stream byte counts. Any mismatch fails the test.
 
-Every payload byte is derived from its stream and offset, and the receiver checks each one as it is read. The sender then checks the receiver's byte count for every stream against its own. This catches lost, duplicated, reordered, shifted or corrupted data, and data delivered on the wrong stream. The pattern repeats every 65,521 bytes (a prime), so a shift by an exact multiple of that would go unnoticed. The run exits non-zero, naming the stream and offset, if any byte or count is wrong, or if the transfer fails.
+## Protocol
 
-The last three lines show what moving that data cost this endpoint:
+ALPN `embedded-quic-perf/1`, one connection per test. Integers are big-endian.
 
-- `efficiency` divides application bytes by the UDP payload bytes this side sent (sender) or received (receiver) over the whole connection, handshake included. IP and UDP headers aren't counted. On the sender, the gap is QUIC framing, encryption overhead and retransmissions. The receiver can't see packets that were lost on the way, so its figure is a little higher when there is loss.
-- `loss` is the packets this endpoint declared lost, out of those it sent. On the receiver these are mostly ACK packets.
-- `cpu` is this process's user plus system CPU time from its first data byte until the transfer completed, and the goodput that time bought. It is not available on non-Unix platforms.
+1. The client opens bidirectional stream 0 and sends a request: `EQP1`, reverse flag (`u8`), stream count (`u8`), two zero bytes, seconds (`u32`). The server replies `RDY1`.
+2. The sender opens the unidirectional data streams, writes for the requested time, then finishes them.
+3. The receiver sends a report and FIN: `RES1`, microseconds (`u64`), stream count (`u8`), bytes per stream (`u64` each). The sender replies `ACK1` and FIN.
+4. The client closes the connection with code 0.
 
-## Linux tuning
+`testdata/protocol_v1.rs` holds the golden vectors. Any change to them needs a new protocol version.
 
-The kernel caps `--socket-buffer` at `net.core.rmem_max` and `net.core.wmem_max`, which many distributions set to 208 KiB. If the receive buffer is too small, datagrams are dropped before QUIC sees them, and those drops look like congestion. Raise both limits to at least the requested size, on both hosts:
+## Tests
 
 ```sh
-sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
+cargo test --locked --manifest-path perf/Cargo.toml
+cargo test --locked --manifest-path perf/common/Cargo.toml
 ```
-
-On startup the tool prints `UDP buffers: receive=… send=…`. Linux reports double the size it applied, so a 4 MiB request that took full effect shows as 8 MiB. A smaller figure means the cap is still too low.
-
-At high packet rates the NIC can also fill its backlog queue before packets reach the socket. If that happens, raise `net.core.netdev_max_backlog` (default 1000):
-
-```sh
-sudo sysctl -w net.core.netdev_max_backlog=5000
-```
-
-To check where packets are dropped, compare `nstat -az UdpRcvbufErrors UdpSndbufErrors` before and after a run. If these counters grew, the socket buffers are too small. Drops counted in the second column of `/proc/net/softnet_stat` mean the backlog queue overflowed.
-
-`sysctl -w` changes last until reboot. To keep them, put them in a file under `/etc/sysctl.d/` and run `sudo sysctl --system`.
-
-## Tips
-
-- Expect one CPU core at 100 % on each side while a test runs.
-- Results reflect large buffers chosen for maximum goodput, not the small defaults a device would use. See [Sizing](../README.md#sizing).

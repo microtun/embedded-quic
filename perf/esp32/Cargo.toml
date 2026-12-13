@@ -1,0 +1,54 @@
+[package]
+name = "embedded-quic-perf-esp32"
+version = "0.1.0"
+edition = "2024"
+description = "embedded-quic-perf server for ESP32-C3 on Embassy and Wi-Fi SoftAP"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "embedded-quic-perf-esp32"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+# Same algorithms as the host and STM32, using the alloc backend like the host.
+embedded-quic = { path = "../..", features = ["alloc"] }
+embedded-quic-perf-common = { path = "../common" }
+
+[build-dependencies]
+embedded-quic-perf-build-settings = { path = "../build-settings" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+embedded-quic = { path = "../..", features = ["defmt"] }
+embassy-executor = { version = "0.10", features = ["defmt"] }
+# Used through embedded-quic-perf-common; here for the defmt timestamps.
+embassy-time = { version = "0.5", features = ["defmt", "defmt-timestamp-uptime"] }
+embassy-net = { version = "0.9", features = ["defmt", "udp", "proto-ipv4", "medium-ethernet"] }
+esp-hal = { version = "~1.1.0", features = ["esp32c3", "unstable", "defmt"] }
+esp-radio = { version = "0.18.0", features = ["esp32c3", "wifi", "esp-alloc", "unstable", "defmt"] }
+esp-rtos = { version = "0.3.0", features = ["esp32c3", "embassy", "esp-radio", "esp-alloc", "defmt"] }
+esp-alloc = { version = "0.10.0", features = ["esp32c3"] }
+esp-println = { version = "0.17.0", features = ["esp32c3", "defmt-espflash"] }
+esp-backtrace = { version = "0.19.0", features = ["esp32c3", "panic-handler", "defmt"] }
+esp-bootloader-esp-idf = { version = "0.5", features = ["esp32c3"] }
+defmt = "1"
+static_cell = "2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+debug = 2
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
