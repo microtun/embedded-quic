@@ -1,15 +1,16 @@
 //! Stateless datagram classification and version negotiation.
 
-use crate::packet::{self, HeaderForm, LongType, MIN_INITIAL_SIZE, VERSION_1, VERSION_2};
+use crate::packet::{self, HeaderForm, LongType, MIN_INITIAL_SIZE, Version, VersionList};
 use crate::types::{ConnectionId, LOCAL_CID_LEN, MIN_INITIAL_DCID_LEN};
 
 /// Routing-relevant facts about a received datagram (its first packet).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
-    /// QUIC Initial: may create a new connection if no existing one matches `dcid`.
-    /// `acceptable` is true if it meets the size/CID-length rules for a new connection.
+    /// QUIC Initial: may create a new connection if no existing one matches `dcid`
+    /// and the endpoint uses `version`. `acceptable` is true if it meets the size/CID-length rules for a new connection.
     Initial {
         dcid: ConnectionId,
+        version: Version,
         acceptable: bool,
     },
     /// Any other supported QUIC packet for connection `dcid`.
@@ -30,9 +31,10 @@ pub fn peek(datagram: &[u8]) -> Route {
     match h.form {
         HeaderForm::Long {
             ty: LongType::Initial,
-            ..
+            version,
         } => Route::Initial {
             dcid,
+            version: Version::from_wire(version).expect("parsed as a supported version"),
             acceptable: datagram.len() >= MIN_INITIAL_SIZE && h.dcid.len() >= MIN_INITIAL_DCID_LEN,
         },
         HeaderForm::Long { .. } | HeaderForm::Short => Route::Existing { dcid },
@@ -44,9 +46,13 @@ pub fn peek(datagram: &[u8]) -> Route {
 }
 
 /// Write a Version Negotiation packet answering `datagram` (RFC 9000 §17.2.1),
-/// advertising QUIC v1 and v2. Returns the length, or `None` if `datagram` is not a
+/// advertising `versions`. Returns the length, or `None` if `datagram` is not a
 /// long-header packet or `out` is too small.
-pub fn write_version_negotiation(datagram: &[u8], out: &mut [u8]) -> Option<usize> {
+pub fn write_version_negotiation(
+    versions: &[Version],
+    datagram: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
     // Invariant prefix: first byte, four-byte version, two CID lengths (§17.2.1).
     if datagram.len() < 7 || datagram[0] & packet::LONG_HEADER_BIT == 0 {
         return None;
@@ -55,8 +61,11 @@ pub fn write_version_negotiation(datagram: &[u8], out: &mut [u8]) -> Option<usiz
     let dcid = datagram.get(6..6 + dl)?;
     let sl = *datagram.get(6 + dl)? as usize;
     let scid = datagram.get(7 + dl..7 + dl + sl)?;
-    // Three four-byte versions follow the swapped connection IDs.
-    let n = 1 + 4 + 1 + sl + 1 + dl + 12;
+    let versions = VersionList::new(versions);
+    let versions = versions.as_slice();
+    // The versions and a reserved one, four bytes each, follow the swapped
+    // connection IDs.
+    let n = 1 + 4 + 1 + sl + 1 + dl + 4 * versions.len() + 4;
     if out.len() < n {
         return None;
     }
@@ -71,10 +80,12 @@ pub fn write_version_negotiation(datagram: &[u8], out: &mut [u8]) -> Option<usiz
     out[6..6 + sl].copy_from_slice(scid);
     out[6 + sl] = dl as u8;
     out[7 + sl..7 + sl + dl].copy_from_slice(dcid);
-    let at = 7 + sl + dl;
-    out[at..at + 4].copy_from_slice(&VERSION_1.to_be_bytes());
-    out[at + 4..at + 8].copy_from_slice(&VERSION_2.to_be_bytes());
+    let mut at = 7 + sl + dl;
+    for v in versions {
+        out[at..at + 4].copy_from_slice(&v.wire().to_be_bytes());
+        at += 4;
+    }
     // a reserved "greasing" version (RFC 9000 §15) so clients don't ossify
-    out[at + 8..at + 12].copy_from_slice(&0x1a2a_3a4au32.to_be_bytes());
+    out[at..at + 4].copy_from_slice(&0x1a2a_3a4au32.to_be_bytes());
     Some(n)
 }

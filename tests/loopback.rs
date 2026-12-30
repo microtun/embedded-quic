@@ -28,6 +28,7 @@ fn configs_with(mutual: bool, version: Version, server: KeyKind, client: KeyKind
     let alpn: &'static [&'static [u8]] = leak([b"test".as_slice()]);
     let mut c = Config::new(alpn);
     c.version = version;
+    c.versions = leak([version]); // tests/version_negotiation.rs covers switching
     c.peer_auth = PeerAuth::Pinned(spk);
     c.server_name = Some("example.com");
     if mutual {

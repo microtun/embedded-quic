@@ -28,6 +28,15 @@ pub(super) struct HandshakeState {
     pub(super) done_frame: Pending,
     pub(super) connected_event: bool,
     pub(super) confirmed_event: bool,
+    /// Version of the client's first flight: the RFC 9368 Original Version, or
+    /// after `vn_original` was given up, the version the client restarted with.
+    pub(super) first_flight_version: Version,
+    /// The negotiated version is known, so `Connection::version` no longer
+    /// changes. Server: the ClientHello was read. Client: the server switched
+    /// version, or sent CRYPTO data without doing so (RFC 9369 §4).
+    pub(super) version_settled: bool,
+    /// Client: the version given up after a Version Negotiation packet.
+    pub(super) vn_original: Option<Version>,
 }
 
 impl HandshakeState {
@@ -47,6 +56,9 @@ impl HandshakeState {
         done_frame: Pending::None,
         connected_event: false,
         confirmed_event: false,
+        first_flight_version: Version::V1,
+        version_settled: false,
+        vn_original: None,
     };
 }
 
@@ -109,6 +121,13 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             if c.len() < mlen {
                 break;
             }
+            if !self.is_client && !self.handshake.version_settled {
+                // The first message is the ClientHello. Decide before TLS
+                // answers it: every CRYPTO frame we send, a HelloRetryRequest
+                // included, uses the negotiated version (RFC 9369 §4.1).
+                let offer = client_hello_version_information(&self.crypto_rx.contiguous()[..mlen]);
+                self.select_version(offer);
+            }
             {
                 let mut sink = Sink {
                     bufs: &mut self.crypto_send,
@@ -168,8 +187,8 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             rx.zeroize();
             tx.zeroize();
         }
-        // Validate the chosen version as soon as the peer's parameters arrive,
-        // before reporting the handshake complete. No compatible switch is offered.
+        // Validate the versions as soon as the peer's parameters arrive,
+        // before reporting the handshake complete.
         if let Some(p) = self.tls.peer_params() {
             self.validate_peer_version(p.version_information)?;
         }
@@ -194,19 +213,90 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         Ok(())
     }
 
+    /// Server: choose the negotiated version from the client's offer
+    /// (RFC 9368 §2.3) and switch to it.
+    #[inline(never)]
+    fn select_version(&mut self, offer: Option<VersionInformation>) {
+        self.handshake.version_settled = true;
+        // A client that did not choose the version it sent its flight in fails
+        // `validate_peer_version` once TLS has read the ClientHello.
+        let Some(offer) = offer.filter(|o| o.chosen == self.version.wire()) else {
+            return;
+        };
+        if let Some(v) = offer.available.select(self.cfg().versions)
+            && v != self.version
+        {
+            debug!("embedded-quic: switching to compatible {:?}", v);
+            self.version = v;
+            self.install_initial_keys(v);
+            // Our Chosen Version is the negotiated one.
+            self.encode_local_tp();
+        }
+    }
+
+    /// Whether to try an Initial packet of version `v`, which is not
+    /// `self.version`, using keys derived for `v`.
+    ///
+    /// Client: the server may have switched to another version we offered.
+    /// Server: we switched, but the client goes on sending in its original
+    /// version until it learns that. Both end when the Initial keys are
+    /// discarded, for a server on the first Handshake packet in the negotiated
+    /// version (RFC 9369 §4.1).
+    pub(super) fn accepts_initial_version(&self, v: Version) -> bool {
+        self.keys[Initial.index()].is_some()
+            && if self.is_client {
+                !self.handshake.version_settled && self.cfg().versions.contains(&v)
+            } else {
+                v == self.handshake.first_flight_version
+            }
+    }
+
+    /// RFC 9368 §4: authenticated downgrade checks on the peer's Version
+    /// Information.
     pub(super) fn validate_peer_version(
         &self,
         info: Option<VersionInformation>,
     ) -> Result<(), TransportError> {
-        match info {
-            Some(v) if v.chosen == self.version.wire() => Ok(()),
-            // Legacy v1 endpoints need not implement RFC 9368.
-            None if self.version == Version::V1 => Ok(()),
-            _ => Err(TransportError::new(
-                code::VERSION_NEGOTIATION_ERROR,
-                "missing or mismatched version_information",
-            )),
+        let err = |r| Err(TransportError::new(code::VERSION_NEGOTIATION_ERROR, r));
+        let first_flight = self.handshake.first_flight_version;
+        let Some(info) = info else {
+            // Legacy v1 endpoints need not implement RFC 9368. After a Version
+            // Negotiation packet, §8 reads a missing parameter from a v1 server
+            // as "chosen v1, available v1", which passes the checks below.
+            return if self.version == Version::V1 && first_flight == Version::V1 {
+                Ok(())
+            } else {
+                err("missing version_information")
+            };
+        };
+        // A client chooses the version of its first flight, a server the
+        // negotiated version. A client only follows the server to versions it
+        // offered, so this also checks the server's choice against the offer.
+        let expected = if self.is_client {
+            self.version
+        } else {
+            first_flight
+        };
+        if info.chosen != expected.wire() {
+            return err("mismatched version_information");
         }
+        // After acting on a Version Negotiation packet, check that an honest
+        // one would have led to the same version. That packet would have
+        // listed the server's Available Versions and the negotiated version,
+        // and we ignore one that lists our original version.
+        if let Some(original) = self.handshake.vn_original {
+            let mut offered = info.available;
+            offered.push(self.version);
+            let honest = if info.available.contains(original) {
+                Some(original)
+            } else {
+                offered.select(self.cfg().versions)
+            };
+            if info.none_available || honest != Some(self.version) {
+                return err("version downgrade detected");
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn apply_peer_params(&mut self) -> Result<(), TransportError> {

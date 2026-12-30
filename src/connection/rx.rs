@@ -92,14 +92,26 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             };
             let pkt = &mut buf[off..off + plen];
             off += plen;
+            // The version of an Initial from the other side of a compatible
+            // version switch. Other packets must match `self.version`.
+            let other_version = match form {
+                HeaderForm::Long {
+                    ty: LongType::Initial,
+                    version,
+                } => Version::from_wire(version)
+                    .filter(|&v| v != self.version && self.accepts_initial_version(v)),
+                _ => None,
+            };
             let res = match form {
                 HeaderForm::VersionNegotiation => {
-                    self.on_version_negotiation(dcid, scid, &pkt[raw_off..])
+                    self.on_version_negotiation(now, dcid, scid, &pkt[raw_off..])
                 }
                 HeaderForm::UnsupportedVersion { .. } => {
                     Err(PacketError::Drop(DropReason::UnsupportedPacket))
                 }
-                HeaderForm::Long { version, .. } if version != self.version.wire() => {
+                HeaderForm::Long { version, .. }
+                    if version != self.version.wire() && other_version.is_none() =>
+                {
                     Err(PacketError::Drop(DropReason::UnsupportedPacket))
                 }
                 HeaderForm::Long {
@@ -118,7 +130,16 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                 } if !self.is_client && total < MIN_INITIAL_SIZE => {
                     Err(PacketError::Drop(DropReason::ShortInitial))
                 }
-                _ => self.on_protected(now, form, dcid, scid, token_empty, pn_offset, pkt),
+                _ => self.on_protected(
+                    now,
+                    form,
+                    other_version,
+                    dcid,
+                    scid,
+                    token_empty,
+                    pn_offset,
+                    pkt,
+                ),
             };
             match res {
                 Ok(()) => any_ok = true,
@@ -210,13 +231,17 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
 
     pub(super) fn on_version_negotiation(
         &mut self,
+        now: Instant,
         dcid: ConnectionId,
         scid: ConnectionId,
         list: &[u8],
     ) -> Result<(), PacketError> {
         if !self.is_client
+            || self.state != State::Handshake
             || self.handshake.got_server_packet
             || self.handshake.retry_scid.is_some()
+            // Act on only one (RFC 9368 §4).
+            || self.handshake.vn_original.is_some()
         {
             return Err(PacketError::Drop(DropReason::Ignored));
         }
@@ -234,6 +259,17 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             return Err(PacketError::Drop(DropReason::Ignored));
         }
         debug!("embedded-quic: server does not support our QUIC version");
+        let mut offered = VersionList::EMPTY;
+        for v in list.chunks(4).filter_map(|v| v.try_into().ok()) {
+            if let Some(v) = Version::from_wire(u32::from_be_bytes(v)) {
+                offered.push(v);
+            }
+        }
+        if let Some(v) = offered.select(self.cfg().versions)
+            && self.restart_with_version(now, v).is_ok()
+        {
+            return Ok(());
+        }
         self.state = State::Closed;
         self.clear_secrets();
         self.close.reason = Some(CloseReason::VersionMismatch);
@@ -275,7 +311,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             .map_err(|_| PacketError::Drop(DropReason::Ignored))?;
         self.handshake.retry_scid = Some(scid);
         self.dcid = scid;
-        self.install_initial_keys(scid.as_slice());
+        self.install_initial_keys(self.version);
         // Reset recovery for the Initial space and resend the ClientHello.
         for p in self.recovery.sent.iter_mut().filter(|p| p.used) {
             self.recovery.cc.remove(p.size as u64);
@@ -296,6 +332,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         &mut self,
         now: Instant,
         form: HeaderForm,
+        other_version: Option<Version>,
         dcid: ConnectionId,
         scid: ConnectionId,
         token_empty: bool,
@@ -338,61 +375,24 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         if self.failed_auth >= AEAD_INTEGRITY_LIMIT {
             return Err(PacketError::Drop(DropReason::DecryptionFailed));
         }
-        // Header protection.
-        let (first, trunc, pn_len) = {
-            let hk = match sp {
-                Application => {
-                    if !self.is_client && !self.tls.is_complete() {
-                        // RFC 9001 §5.7
-                        return Err(PacketError::Drop(DropReason::NoKeys));
-                    }
-                    match self.app.as_ref() {
-                        Some(a) => &a.rx_hp,
-                        None => return Err(PacketError::Drop(DropReason::NoKeys)),
-                    }
-                }
-                _ => match &self.keys[sp.index()] {
-                    Some(k) => &k.rx.header,
-                    None => return Err(PacketError::Drop(DropReason::NoKeys)),
-                },
-            };
-            packet::unprotect_header(pkt, pn_offset, hk)
-                .map_err(|_| PacketError::Drop(DropReason::Malformed))?
-        };
-        let pn = packet::decode_pn(self.spaces[sp.index()].largest_rx, trunc, pn_len);
-        if pn > crate::codec::VARINT_MAX {
-            return Err(PacketError::Drop(DropReason::Malformed));
+        // The keys for an Initial of another version exist only while we open
+        // it. Holding them would cost every connection RAM for a few packets.
+        if let Some(v) = other_version {
+            self.install_initial_keys(v);
         }
-        let hdr_len = pn_offset + pn_len;
-        if pkt.len() < hdr_len + TAG_LEN {
-            return Err(PacketError::Drop(DropReason::Malformed));
-        }
-        let plen = pkt.len();
-        let (header, rest) = pkt.split_at_mut(hdr_len);
-        let (payload, tag) = rest.split_at_mut(plen - hdr_len - TAG_LEN);
-        let opened = if sp == Application {
-            self.open_1rtt(now, first, pn, header, payload, tag)
-        } else {
-            let k = self.keys[sp.index()].as_ref().unwrap();
-            k.rx.packet
-                .open(pn, header, payload, tag)
-                .map_err(|_| PacketError::Drop(DropReason::DecryptionFailed))
-        };
-        match opened {
-            Ok(()) => {}
-            Err(PacketError::Drop(reason)) => {
-                self.failed_auth = self.failed_auth.saturating_add(1);
-                if self.failed_auth >= AEAD_INTEGRITY_LIMIT {
-                    return Err(TransportError::new(
-                        code::AEAD_LIMIT_REACHED,
-                        "AEAD receive limit",
-                    )
-                    .into());
-                }
-                return Err(PacketError::Drop(reason));
+        let opened = self.unprotect(now, sp, pn_offset, pkt);
+        if let Some(v) = other_version {
+            if self.is_client && opened.is_ok() {
+                // The server moved us to a compatible version (RFC 9368 §2.3).
+                debug!("embedded-quic: server switched to compatible {:?}", v);
+                self.version = v;
+                self.handshake.version_settled = true;
+            } else {
+                self.install_initial_keys(self.version);
             }
-            Err(e) => return Err(e),
         }
+        let (first, pn, hdr_len) = opened?;
+        let payload = &pkt[hdr_len..pkt.len() - TAG_LEN];
         if !self.is_client && sp == Initial {
             self.handshake.initial_integrity_verified = true;
         }
@@ -468,6 +468,73 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         Ok(())
     }
 
+    /// Remove header protection and decrypt in place. Returns the unprotected
+    /// first byte, the packet number and the header length.
+    fn unprotect(
+        &mut self,
+        now: Instant,
+        sp: PacketSpace,
+        pn_offset: usize,
+        pkt: &mut [u8],
+    ) -> Result<(u8, u64, usize), PacketError> {
+        // Header protection.
+        let (first, trunc, pn_len) = {
+            let hk = match sp {
+                Application => {
+                    if !self.is_client && !self.tls.is_complete() {
+                        // RFC 9001 §5.7
+                        return Err(PacketError::Drop(DropReason::NoKeys));
+                    }
+                    match self.app.as_ref() {
+                        Some(a) => &a.rx_hp,
+                        None => return Err(PacketError::Drop(DropReason::NoKeys)),
+                    }
+                }
+                _ => match &self.keys[sp.index()] {
+                    Some(k) => &k.rx.header,
+                    None => return Err(PacketError::Drop(DropReason::NoKeys)),
+                },
+            };
+            packet::unprotect_header(pkt, pn_offset, hk)
+                .map_err(|_| PacketError::Drop(DropReason::Malformed))?
+        };
+        let pn = packet::decode_pn(self.spaces[sp.index()].largest_rx, trunc, pn_len);
+        if pn > crate::codec::VARINT_MAX {
+            return Err(PacketError::Drop(DropReason::Malformed));
+        }
+        let hdr_len = pn_offset + pn_len;
+        if pkt.len() < hdr_len + TAG_LEN {
+            return Err(PacketError::Drop(DropReason::Malformed));
+        }
+        let plen = pkt.len();
+        let (header, rest) = pkt.split_at_mut(hdr_len);
+        let (payload, tag) = rest.split_at_mut(plen - hdr_len - TAG_LEN);
+        let opened = if sp == Application {
+            self.open_1rtt(now, first, pn, header, payload, tag)
+        } else {
+            let k = self.keys[sp.index()].as_ref().unwrap();
+            k.rx.packet
+                .open(pn, header, payload, tag)
+                .map_err(|_| PacketError::Drop(DropReason::DecryptionFailed))
+        };
+        match opened {
+            Ok(()) => {}
+            Err(PacketError::Drop(reason)) => {
+                self.failed_auth = self.failed_auth.saturating_add(1);
+                if self.failed_auth >= AEAD_INTEGRITY_LIMIT {
+                    return Err(TransportError::new(
+                        code::AEAD_LIMIT_REACHED,
+                        "AEAD receive limit",
+                    )
+                    .into());
+                }
+                return Err(PacketError::Drop(reason));
+            }
+            Err(e) => return Err(e),
+        }
+        Ok((first, pn, hdr_len))
+    }
+
     pub(super) fn process_frames(
         &mut self,
         now: Instant,
@@ -515,7 +582,14 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             Frame::Padding | Frame::Ping => {}
             Frame::Datagram { data, frame_len } => self.on_datagram(data, frame_len)?,
             Frame::Ack(a) => self.on_ack(now, sp, &a)?,
-            Frame::Crypto { offset, data } => self.on_crypto(now, sp, offset, data)?.or_drop()?,
+            Frame::Crypto { offset, data } => {
+                // A server sends CRYPTO only in the negotiated version, so
+                // from here on it can no longer switch (RFC 9369 §4).
+                if self.is_client {
+                    self.handshake.version_settled = true;
+                }
+                self.on_crypto(now, sp, offset, data)?.or_drop()?
+            }
             Frame::Stream {
                 id,
                 offset,

@@ -35,7 +35,7 @@ use crate::auth::{self, MAX_SIG_LEN, PeerKey, SCHEMES};
 use crate::codec::{BufferFull, Reader, Writer};
 use crate::config::{Config, Identity, PeerAuth};
 use crate::crypto::{CIPHER_SUITES, CipherSuite, Hash, MAX_HASH_LEN, TrafficSecret};
-use crate::transport_params::TransportParams;
+use crate::transport_params::{TransportParams, VersionInformation};
 use crate::types::TransportError;
 
 mod certificate;
@@ -46,6 +46,7 @@ mod server;
 mod transcript;
 
 use kex::*;
+pub(crate) use server::client_hello_version_information;
 use transcript::Transcript;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

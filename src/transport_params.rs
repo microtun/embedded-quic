@@ -1,7 +1,7 @@
 //! QUIC transport parameters (RFC 9000 §18).
 
 use crate::codec::{BufferFull, Reader, Writer, varint_len};
-use crate::packet::{MIN_INITIAL_SIZE, VERSION_1, VERSION_2, Version};
+use crate::packet::{MIN_INITIAL_SIZE, Version, VersionList};
 use crate::types::{ConnectionId, MAX_STREAMS_LIMIT, RESET_TOKEN_LEN, TransportError, code};
 
 // Defaults and validity bounds for transport parameters (RFC 9000 §18.2).
@@ -40,23 +40,24 @@ mod id {
     pub const MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20; // RFC 9221 §3
 }
 
-/// RFC 9368 version information. Only the locally supported available versions
-/// are retained; unknown versions are parsed and validated without allocation.
+/// RFC 9368 §3 Version Information. Only the available versions we support are
+/// retained; unknown versions are parsed and validated without allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VersionInformation {
     pub chosen: u32,
-    pub available_v1: bool,
-    pub available_v2: bool,
+    /// Supported versions from the sender's Available Versions, in its order.
+    pub(crate) available: VersionList,
+    /// The sender listed no available versions at all, not even unknown ones.
+    /// Only a server may do so (RFC 9368 §3).
+    pub(crate) none_available: bool,
 }
 
 impl VersionInformation {
-    pub(crate) fn local(version: Version, is_client: bool) -> Self {
-        // A singleton client offer explicitly disables compatible switching.
-        // The server advertises both fully deployed versions.
+    pub(crate) fn local(chosen: Version, available: &[Version]) -> Self {
         Self {
-            chosen: version.wire(),
-            available_v1: !is_client || version == Version::V1,
-            available_v2: !is_client || version == Version::V2,
+            chosen: chosen.wire(),
+            available: VersionList::new(available),
+            none_available: available.is_empty(),
         }
     }
 }
@@ -181,13 +182,11 @@ impl TransportParams {
         }
         if let Some(v) = self.version_information {
             w.varint(id::VERSION_INFORMATION)?;
-            w.varint(4 + 4 * (u64::from(v.available_v1) + u64::from(v.available_v2)))?;
+            let available = v.available.as_slice();
+            w.varint(4 + 4 * available.len() as u64)?;
             w.u32(v.chosen)?;
-            if v.available_v1 {
-                w.u32(VERSION_1)?;
-            }
-            if v.available_v2 {
-                w.u32(VERSION_2)?;
+            for a in available {
+                w.u32(a.wire())?;
             }
         }
         if self.max_datagram_frame_size != 0 {
@@ -329,8 +328,8 @@ impl TransportParams {
                     }
                     let mut info = VersionInformation {
                         chosen,
-                        available_v1: false,
-                        available_v2: false,
+                        available: VersionList::EMPTY,
+                        none_available: versions.is_empty(),
                     };
                     let mut contains_chosen = false;
                     while !versions.is_empty() {
@@ -339,8 +338,9 @@ impl TransportParams {
                             return Err(err("zero available version"));
                         }
                         contains_chosen |= v == chosen;
-                        info.available_v1 |= v == VERSION_1;
-                        info.available_v2 |= v == VERSION_2;
+                        if let Some(v) = Version::from_wire(v) {
+                            info.available.push(v);
+                        }
                     }
                     if !from_server && !contains_chosen {
                         return Err(err("chosen version missing from client offer"));
@@ -510,13 +510,52 @@ mod tests {
                 if !is_client {
                     p.original_dcid = ConnectionId::new(&[2; 8]);
                 }
-                p.version_information = Some(VersionInformation::local(version, is_client));
-                let mut buf = [0; 128];
-                let mut w = Writer::new(&mut buf);
-                p.encode(&mut w).unwrap();
-                let n = w.len();
-                assert_eq!(TransportParams::decode(&buf[..n], !is_client).unwrap(), p);
+                for available in [
+                    &[version][..],
+                    &[Version::V1, Version::V2],
+                    &[Version::V2, Version::V1],
+                ] {
+                    p.version_information = Some(VersionInformation::local(version, available));
+                    let mut buf = [0; 128];
+                    let mut w = Writer::new(&mut buf);
+                    p.encode(&mut w).unwrap();
+                    let n = w.len();
+                    assert_eq!(TransportParams::decode(&buf[..n], !is_client).unwrap(), p);
+                }
             }
+        }
+        // Unknown and repeated available versions are accepted and dropped.
+        let offer = [
+            0x0f, 0x00, 0x11, 0x14, 0, 0, 0, 1, 0x1a, 0x2a, 0x3a, 0x4a, 0, 0, 0, 1, 0x6b, 0x33,
+            0x43, 0xcf, 0, 0, 0, 1,
+        ];
+        assert_eq!(
+            TransportParams::decode(&offer, false)
+                .unwrap()
+                .version_information,
+            Some(VersionInformation::local(
+                Version::V1,
+                &[Version::V1, Version::V2]
+            ))
+        );
+        // Only a server may leave its list empty or omit its chosen version.
+        for (server_info, none_available) in [
+            (&[0x11, 0x04, 0, 0, 0, 1][..], true),
+            (&[0x11, 0x08, 0, 0, 0, 1, 0x1a, 0x2a, 0x3a, 0x4a], false),
+        ] {
+            let mut buf = [0; 32];
+            buf[..4].copy_from_slice(&[0x0f, 0x00, 0x00, 0x00]);
+            let n = 4 + server_info.len();
+            buf[4..n].copy_from_slice(server_info);
+            let info = TransportParams::decode(&buf[..n], true)
+                .unwrap()
+                .version_information
+                .unwrap();
+            assert_eq!(info.available, VersionList::EMPTY);
+            assert_eq!(info.none_available, none_available);
+            // The same value from a client (without the original DCID).
+            buf[2..n - 2].copy_from_slice(server_info);
+            assert!(TransportParams::decode(&buf[..n - 2], false).is_err());
         }
         // initial_scid followed by malformed version_information values.
         let base = [0x0f, 0x00];

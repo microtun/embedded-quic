@@ -419,15 +419,7 @@ where
     ) -> Handled {
         match peek(datagram) {
             Route::Drop => self.reset_fallback(now, from, datagram),
-            Route::UnsupportedVersion { respond: true } => {
-                match write_version_negotiation(datagram, reply) {
-                    Some(n) => Handled::Reply(n),
-                    None => self.dropped(Dropped::UnsupportedVersion),
-                }
-            }
-            Route::UnsupportedVersion { respond: false } => {
-                self.dropped(Dropped::UnsupportedVersion)
-            }
+            Route::UnsupportedVersion { respond } => self.refuse_version(respond, datagram, reply),
             Route::Existing { dcid } => match self.find(&dcid) {
                 Some(i) => {
                     let slot = self.store.get(i).unwrap();
@@ -446,7 +438,11 @@ where
                 }
                 None => self.reset_fallback(now, from, datagram),
             },
-            Route::Initial { dcid, acceptable } => {
+            Route::Initial {
+                dcid,
+                version,
+                acceptable,
+            } => {
                 if let Some(i) = self.find(&dcid) {
                     let slot = self.store.get(i).unwrap();
                     if slot.peer != Some(from) {
@@ -454,6 +450,10 @@ where
                     }
                     slot.conn.handle_datagram(now, datagram);
                     return Handled::Delivered(ConnHandle(i, slot.generation));
+                }
+                if !self.cfg.versions.contains(&version) {
+                    let respond = datagram.len() >= MIN_INITIAL_SIZE;
+                    return self.refuse_version(respond, datagram, reply);
                 }
                 if !acceptable
                     || datagram.len() as u64
@@ -515,6 +515,18 @@ where
                 self.next_generation = next_generation;
                 Handled::Accepted(ConnHandle(i, generation))
             }
+        }
+    }
+
+    /// Answer a datagram whose version we do not use with a Version
+    /// Negotiation packet, if it is long enough to `respond` to.
+    fn refuse_version(&mut self, respond: bool, datagram: &[u8], reply: &mut [u8]) -> Handled {
+        match respond
+            .then(|| write_version_negotiation(self.cfg.versions, datagram, reply))
+            .flatten()
+        {
+            Some(n) => Handled::Reply(n),
+            None => self.dropped(Dropped::UnsupportedVersion),
         }
     }
 

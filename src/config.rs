@@ -25,9 +25,22 @@ pub enum PeerAuth<'a> {
 
 /// Connection configuration. Usually lives in a `static`.
 pub struct Config<'a> {
-    /// Client: initial QUIC wire version (v1 by default). Servers ignore this
-    /// setting and select the version from the incoming Initial packet.
+    /// Client: QUIC version of the first flight (v1 by default). Must be one of
+    /// [`versions`](Self::versions). Servers ignore this setting.
     pub version: Version,
+    /// QUIC versions this endpoint may use, most preferred first (RFC 9368).
+    /// The default is v2, then v1. List a single version to rule out the other.
+    ///
+    /// * Server: a client that starts with a listed version and offers a more
+    ///   preferred one is moved to it during the handshake, without an extra
+    ///   round trip (compatible version negotiation). A client that starts
+    ///   with an unlisted version is answered with a Version Negotiation packet.
+    /// * Client: the versions offered to the server, which makes the choice.
+    ///   If the server does not support [`version`](Self::version), the client
+    ///   starts over once with its most preferred version that the server does.
+    ///
+    /// [`Connection::version`](crate::Connection::version) reports the outcome.
+    pub versions: &'a [Version],
     /// ALPN protocols in preference order. At least one is required.
     pub alpn: &'a [&'a [u8]],
     /// Client: optional SNI routing hint (not an authentication name).
@@ -73,6 +86,7 @@ impl<'a> Config<'a> {
     pub const fn new(alpn: &'a [&'a [u8]]) -> Self {
         Self {
             version: Version::V1,
+            versions: &[Version::V2, Version::V1],
             alpn,
             server_name: None,
             identity: None,

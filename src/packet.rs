@@ -49,6 +49,54 @@ impl Version {
         }
     }
 }
+
+/// Distinct supported versions, in order of preference.
+///
+/// Unused slots always hold `Version::V1`, so derived equality is exact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VersionList {
+    list: [Version; Self::CAPACITY],
+    len: u8,
+}
+
+impl VersionList {
+    /// One slot per [`Version`] variant.
+    const CAPACITY: usize = 2;
+    pub(crate) const EMPTY: Self = Self {
+        list: [Version::V1; Self::CAPACITY],
+        len: 0,
+    };
+
+    pub(crate) fn new(versions: &[Version]) -> Self {
+        let mut l = Self::EMPTY;
+        for &v in versions {
+            l.push(v);
+        }
+        l
+    }
+
+    /// Append `v` unless it is already listed (so this cannot overflow).
+    pub(crate) fn push(&mut self, v: Version) {
+        if !self.contains(v) {
+            self.list[self.len as usize] = v;
+            self.len += 1;
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[Version] {
+        &self.list[..self.len as usize]
+    }
+
+    pub(crate) fn contains(&self, v: Version) -> bool {
+        self.as_slice().contains(&v)
+    }
+
+    /// The first of `preferred` that this list contains.
+    pub(crate) fn select(&self, preferred: &[Version]) -> Option<Version> {
+        preferred.iter().copied().find(|&v| self.contains(v))
+    }
+}
+
 /// Minimum size of datagrams carrying ack-eliciting Initial packets.
 pub const MIN_INITIAL_SIZE: usize = 1200;
 

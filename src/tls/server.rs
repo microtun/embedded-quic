@@ -19,6 +19,36 @@ pub(super) enum ClientHelloAction<'a, 'm> {
     },
 }
 
+/// The version_information transport parameter of a complete ClientHello
+/// message, header included.
+///
+/// The server flight carries the negotiated QUIC version (in our transport
+/// parameters, and by choosing the packet protection keys), so the connection
+/// needs this before TLS processes the message. A ClientHello that does not
+/// parse gives `None`; `on_client_hello` then reports the actual error.
+#[inline(never)]
+pub(crate) fn client_hello_version_information(msg: &[u8]) -> Option<VersionInformation> {
+    let mut r = Reader::new(msg);
+    if r.u8().ok()? != hs::CLIENT_HELLO {
+        return None;
+    }
+    r.u24().ok()?; // body length
+    r.bytes(2 + 32).ok()?; // legacy_version, random
+    r.vec8().ok()?; // legacy_session_id
+    r.vec16().ok()?; // cipher_suites
+    r.vec8().ok()?; // legacy_compression_methods
+    let mut extensions = Reader::new(r.vec16().ok()?);
+    loop {
+        let ty = extensions.u16().ok()?;
+        let data = extensions.vec16().ok()?;
+        if ty == ext::QUIC_TRANSPORT_PARAMETERS {
+            return TransportParams::decode(data, false)
+                .ok()?
+                .version_information;
+        }
+    }
+}
+
 impl Tls {
     pub(super) fn on_client_hello(
         &mut self,

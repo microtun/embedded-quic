@@ -77,6 +77,8 @@ A server runs the same loop, starting with `Connection::accept`, or hands routin
 
 NewReno is the congestion controller unless you set `cfg.congestion_control = CongestionControl::Cubic`. CUBIC regains its window faster after a loss on long, fast paths; on short paths it behaves like NewReno. Each endpoint picks its own; the peer doesn't need to match. Either controller grows its window only while the window is what limits sending, so CUBIC helps only once `B` and `P` (see [Sizing](#sizing)) are large enough not to cap the flight first.
 
+Connections start in QUIC v1 and move to v2 if both sides support it. To stay on v1, set `cfg.versions = &[Version::V1]`.
+
 To see both sides working over real UDP, run `cargo run --example echo`.
 
 ## Sizing
@@ -163,7 +165,7 @@ Enable any combination, as long as there is at least one key exchange, one signa
 ## Supported
 
 - QUIC v1 ([RFC 9000], [RFC 9001], [RFC 9002]) and QUIC v2 ([RFC 9369])
-- Version Negotiation and the version information transport parameter ([RFC 9368])
+- Version negotiation between v1 and v2 ([RFC 9368])
 - TLS 1.3 ([RFC 8446]) with raw public keys ([RFC 7250]), optional client authentication, ALPN ([RFC 7301]) and SNI ([RFC 6066])
 - Hybrid post-quantum key exchange ([RFC 10024]) and standalone ML-KEM ([draft-ietf-tls-mlkem])
 - ECDSA (P-256, P-384) and Ed25519 signatures
@@ -181,7 +183,7 @@ Enable any combination, as long as there is at least one key exchange, one signa
 - X.509 certificates and CA chains: peers are authenticated by pinned key only
 - Sending stateless resets
 - Server preferred address ([RFC 9000 §9.6]): the parameter is validated, then ignored
-- Compatible version upgrades: a client stays on the version it started with
+- Staged version rollout across a server fleet ([RFC 9368 §5])
 - ECN
 - Congestion controllers other than NewReno and CUBIC, and HyStart++
 - HTTP/3 or any other application protocol: this crate is the transport only
@@ -201,6 +203,7 @@ Enable any combination, as long as there is at least one key exchange, one signa
 [RFC 9002 §7]: https://www.rfc-editor.org/rfc/rfc9002#section-7
 [RFC 9221]: https://www.rfc-editor.org/rfc/rfc9221
 [RFC 9368]: https://www.rfc-editor.org/rfc/rfc9368
+[RFC 9368 §5]: https://www.rfc-editor.org/rfc/rfc9368#section-5
 [RFC 9369]: https://www.rfc-editor.org/rfc/rfc9369
 [RFC 9438]: https://www.rfc-editor.org/rfc/rfc9438
 [RFC 10024]: https://www.rfc-editor.org/rfc/rfc10024

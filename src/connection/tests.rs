@@ -36,23 +36,81 @@ fn established_full<const P: usize, const D: usize>() -> Connection<'static, 1, 
 
 #[test]
 fn chosen_version_validation() {
+    use Version::{V1, V2};
+    let both = &[V1, V2][..];
+    let info = |chosen, available| Some(VersionInformation::local(chosen, available));
+    let ok = |c: &Connection<'_, 1, 64>, i| match c.validate_peer_version(i) {
+        Ok(()) => true,
+        Err(e) => {
+            assert_eq!(e.code, code::VERSION_NEGOTIATION_ERROR);
+            false
+        }
+    };
+    for is_client in [true, false] {
+        let mut c = Connection::<1, 64>::new();
+        c.is_client = is_client;
+        assert!(ok(&c, None)); // legacy v1
+        assert!(ok(&c, info(V1, both)));
+        assert!(!ok(&c, info(V2, both)));
+        c.version = V2;
+        c.handshake.first_flight_version = V2;
+        assert!(ok(&c, info(V2, both)));
+        assert!(!ok(&c, info(V1, both)));
+        assert!(!ok(&c, None));
+        // After a compatible switch the client's choice is its original
+        // version, the server's is the negotiated one, and neither may be
+        // missing.
+        c.handshake.first_flight_version = V1;
+        assert_eq!(ok(&c, info(V1, both)), !is_client);
+        assert_eq!(ok(&c, info(V2, both)), is_client);
+        assert!(!ok(&c, None));
+        c.version = V1;
+        c.handshake.first_flight_version = V2;
+        assert!(!ok(&c, None));
+    }
+}
+
+/// RFC 9368 §4: a client that acted on a Version Negotiation packet replays its
+/// choice against the server's authenticated Available Versions.
+#[test]
+fn version_negotiation_replay_detects_downgrade() {
+    use Version::{V1, V2};
+    static ALPN: [&[u8]; 1] = [b"t"];
+    let cfg = Config::new(&ALPN); // prefers v2
     let mut c = Connection::<1, 64>::new();
-    assert!(c.validate_peer_version(None).is_ok()); // legacy v1
-    c.version = Version::V2;
-    assert!(
-        c.validate_peer_version(Some(VersionInformation::local(Version::V2, false)))
-            .is_ok()
-    );
-    assert_eq!(
-        c.validate_peer_version(Some(VersionInformation::local(Version::V1, false)))
-            .unwrap_err()
-            .code,
-        code::VERSION_NEGOTIATION_ERROR
-    );
-    assert_eq!(
-        c.validate_peer_version(None).unwrap_err().code,
-        code::VERSION_NEGOTIATION_ERROR
-    );
+    c.cfg = Some(&cfg);
+    c.is_client = true;
+    c.handshake.vn_original = Some(V2);
+    let check = |c: &mut Connection<'_, 1, 64>, version, info: VersionInformation| {
+        c.version = version;
+        c.validate_peer_version(Some(info)).is_ok()
+    };
+    // The server really lacks v2, or is phasing v1 in or out (it is negotiated
+    // but not listed, §5); an unknown version does not matter.
+    assert!(check(&mut c, V1, VersionInformation::local(V1, &[V1])));
+    let mut unknown_only = VersionInformation::local(V1, &[]);
+    unknown_only.none_available = false;
+    assert!(check(&mut c, V1, unknown_only));
+    // The server supports v2 after all: the packet was forged.
+    assert!(!check(&mut c, V1, VersionInformation::local(V1, &[V1, V2])));
+    assert!(!check(&mut c, V1, VersionInformation::local(V1, &[V2])));
+    // An empty list proves nothing.
+    assert!(!check(&mut c, V1, VersionInformation::local(V1, &[])));
+    // Forged, but the server upgraded us again, so nothing was lost.
+    assert!(check(&mut c, V2, VersionInformation::local(V2, &[V1, V2])));
+    // We would have ignored a list with our original version in it, even where
+    // we prefer the version the forged packet led us to.
+    let mut prefers_v1 = Config::new(&ALPN);
+    prefers_v1.versions = &[V1, V2];
+    c.cfg = Some(&prefers_v1);
+    assert!(!check(&mut c, V1, VersionInformation::local(V1, &[V1, V2])));
+    assert!(check(&mut c, V1, VersionInformation::local(V1, &[V1])));
+    // §8: a v1 server without RFC 9368 support counts as {v1}.
+    c.version = V1;
+    assert!(c.validate_peer_version(None).is_ok());
+    // Without a Version Negotiation packet, Available Versions are not used.
+    c.handshake.vn_original = None;
+    assert!(check(&mut c, V1, VersionInformation::local(V1, &[])));
 }
 
 #[test]
@@ -1021,7 +1079,10 @@ fn largest_local_transport_parameters_fit_their_buffer() {
     p.ack_delay_exponent = ACK_DELAY_EXPONENT;
     p.max_ack_delay = MAX_ACK_DELAY_US / 1000;
     p.disable_active_migration = true;
-    p.version_information = Some(VersionInformation::local(Version::V1, false));
+    p.version_information = Some(VersionInformation::local(
+        Version::V1,
+        &[Version::V1, Version::V2],
+    ));
     p.max_datagram_frame_size = u16::MAX as u64 + 1;
     let mut buf = [0u8; 256];
     let mut w = Writer::new(&mut buf);
@@ -1095,6 +1156,11 @@ fn client_handshake_completes_after_hello_retry_request() {
         server.close_reason()
     );
     assert!(client.tls.retried_for_test());
+    // The HelloRetryRequest already used the negotiated version: a client that
+    // gets CRYPTO data in its original version no longer switches.
+    assert_eq!(client_cfg.version, Version::V1);
+    assert_eq!(client.version(), Version::V2);
+    assert_eq!(server.version(), Version::V2);
     assert_eq!(client.peer_spki_sha256(), Some(&identity.spki_sha256()));
 }
 

@@ -6,13 +6,13 @@ use crate::config::{Config, PeerAuth};
 use crate::crypto::{self, DirectionalKeys, HeaderKey, PacketKey, TAG_LEN, TrafficSecret};
 use crate::entropy::FillResult;
 use crate::frame::{self, AckFrame, Frame};
-use crate::packet::{self, HeaderForm, LongType, MIN_INITIAL_SIZE, Version};
+use crate::packet::{self, HeaderForm, LongType, MIN_INITIAL_SIZE, Version, VersionList};
 use crate::recovery::PacketSpace::{Application, Handshake, Initial};
 use crate::recovery::{
     self, Congestion, DataRange, MAX_DATAGRAM, PacketSpace, RecoveryState, Rtt, SentPacket, ctrl,
 };
 use crate::stream::{Chunk, CryptoRecv, RecvBuf, RecvError, SendBuf, StreamId};
-use crate::tls::{HandshakeSink, Level, Tls};
+use crate::tls::{HandshakeSink, Level, Tls, client_hello_version_information};
 use crate::transport_params::{
     DEFAULT_ACK_DELAY_EXPONENT, DEFAULT_MAX_ACK_DELAY_MS, MAX_UDP_PAYLOAD_SIZE,
     MIN_ACTIVE_CID_LIMIT, TransportParams, VersionInformation,
@@ -299,7 +299,8 @@ pub enum DropReason {
     /// The header or packet length could not be parsed, or the packet is
     /// too short for its header protection sample and tag.
     Malformed,
-    /// A 0-RTT packet, or a long header packet for another QUIC version.
+    /// A 0-RTT packet, or a long header packet for a QUIC version that this
+    /// connection does not use (or, around a version switch, no longer uses).
     UnsupportedPacket,
     /// A Version Negotiation or Retry packet that does not apply at this
     /// point (RFC 9000 §§6.2 and 17.2.5).
@@ -1130,6 +1131,12 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         if cfg.alpn.is_empty() {
             return Err(Error::InvalidConfig("at least one ALPN protocol required"));
         }
+        if cfg.versions.is_empty() {
+            return Err(Error::InvalidConfig("at least one QUIC version required"));
+        }
+        if is_client && !cfg.versions.contains(&cfg.version) {
+            return Err(Error::InvalidConfig("version missing from versions"));
+        }
         if is_client
             && cfg
                 .server_name
@@ -1257,7 +1264,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         p.disable_active_migration = self.is_client || !self.cfg().allow_active_migration;
         p.active_connection_id_limit = MIN_ACTIVE_CID_LIMIT;
         p.initial_scid = Some(self.scid);
-        p.version_information = Some(VersionInformation::local(self.version, self.is_client));
+        p.version_information = Some(VersionInformation::local(self.version, self.cfg().versions));
         p.max_datagram_frame_size = Self::LOCAL_MAX_DATAGRAM_FRAME;
         self.local_tp
             .resize(LOCAL_TP_CAPACITY, 0)
@@ -1268,12 +1275,23 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         self.local_tp.truncate(len);
     }
 
-    fn install_initial_keys(&mut self, dcid: &[u8]) {
-        let (mut c, mut s) = crypto::initial_secrets(self.version, dcid);
+    /// Derive the Initial keys for `version`. All versions use the Destination
+    /// Connection ID of the client's first Initial, or after a Retry, the
+    /// Retry's Source Connection ID (RFC 9001 §5.2).
+    ///
+    /// Not inlined: packet processing calls this on its way to the TLS
+    /// handshake, and must not carry these temporaries on the stack.
+    #[inline(never)]
+    fn install_initial_keys(&mut self, version: Version) {
+        let dcid = match self.handshake.retry_scid {
+            Some(retry) if self.is_client => retry,
+            _ => self.odcid,
+        };
+        let (mut c, mut s) = crypto::initial_secrets(version, dcid.as_slice());
         let (mut rx, mut tx) = if self.is_client { (s, c) } else { (c, s) };
         self.keys[Initial.index()] = Some(LevelKeys {
-            rx: DirectionalKeys::from_secret(self.version, &rx),
-            tx: DirectionalKeys::from_secret(self.version, &tx),
+            rx: DirectionalKeys::from_secret(version, &rx),
+            tx: DirectionalKeys::from_secret(version, &tx),
         });
         c.zeroize();
         s.zeroize();
@@ -1284,9 +1302,13 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
     /// Start a client connection using `cfg.version`. `rng` must fill buffers
     /// with cryptographically secure random bytes; it may return `()` or a
     /// `Result` (see [`FillResult`]). If it fails, the connection is closed
-    /// without producing packets. No automatic version fallback or
-    /// mid-handshake switching is performed. With the `alloc` feature,
+    /// without producing packets. With the `alloc` feature,
     /// `Error::WouldBlock` means a connection buffer could not be allocated.
+    ///
+    /// The server may move the connection to another version in
+    /// `cfg.versions` during the handshake. If it does not support
+    /// `cfg.version`, the client starts over once, within the same handshake
+    /// deadline, with another version from `cfg.versions` that it does.
     pub fn connect<R: FillResult>(
         &mut self,
         cfg: &'a Config<'a>,
@@ -1295,13 +1317,48 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
     ) -> Result<(), Error> {
         let mut rng = |b: &mut [u8]| rng(b).succeeded();
         self.reinit(cfg, true, now)?;
-        self.version = cfg.version;
+        self.start_client_flight(cfg, cfg.version, &mut rng)
+    }
+
+    /// Client: start over in `version`, one the server listed in a Version
+    /// Negotiation packet (RFC 9368 §2.1). The new first flight shares nothing
+    /// with the old one, whose connection IDs the server may still know.
+    /// Not inlined, to keep the ClientHello buffer out of the receive path.
+    #[cold]
+    #[inline(never)]
+    fn restart_with_version(&mut self, now: Instant, version: Version) -> Result<(), Error> {
+        let cfg = self.cfg();
+        let original = self.version;
+        let (deadline, stats) = (self.handshake.deadline, self.stats);
+        // There is no RNG here. The path secret came from it and nothing
+        // derived from it has been used yet, so expand that instead.
+        let seed = Zeroizing::new(self.path.secret);
+        self.reinit(cfg, true, now)?;
+        self.handshake.deadline = deadline;
+        self.handshake.vn_original = Some(original);
+        self.stats = stats;
+        let mut draws = 0u8;
+        self.start_client_flight(cfg, version, &mut |b: &mut [u8]| {
+            crypto::hkdf_expand_label(&seed[..], b"quic vn restart", &[draws], b);
+            draws += 1; // at most 18: two fixed draws and 16 for the scalar
+            true
+        })
+    }
+
+    /// Client: draw a new handshake's randomness and queue its ClientHello.
+    fn start_client_flight(
+        &mut self,
+        cfg: &'a Config<'a>,
+        version: Version,
+        rng: &mut impl FnMut(&mut [u8]) -> bool,
+    ) -> Result<(), Error> {
+        self.version = version;
+        self.handshake.first_flight_version = version;
         let mut dcid = [0u8; LOCAL_CID_LEN];
-        let (random, x) = self.draw_handshake_entropy(&mut rng, Some(&mut dcid))?;
+        let (random, x) = self.draw_handshake_entropy(rng, Some(&mut dcid))?;
         self.dcid = ConnectionId::new(&dcid).unwrap();
         self.odcid = self.dcid;
-        let odcid = self.odcid;
-        self.install_initial_keys(odcid.as_slice());
+        self.install_initial_keys(version);
         self.encode_local_tp();
         let mut sink = Sink {
             bufs: &mut self.crypto_send,
@@ -1321,6 +1378,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
     /// A validly protected Initial that triggers a local protocol/TLS error
     /// returns `Ok(())` in the closing state so `poll_transmit` can send
     /// CONNECTION_CLOSE. `Ok(())` does not mean the handshake succeeded.
+    /// An Initial of a version that `cfg.versions` does not list is refused.
     ///
     /// `retried_from` is `None` for a client's first Initial. For an Initial
     /// that carries a valid Retry token you issued (see
@@ -1355,7 +1413,9 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             else {
                 return Err(Error::InvalidState);
             };
-            let version = Version::from_wire(version).ok_or(Error::InvalidState)?;
+            let version = Version::from_wire(version)
+                .filter(|v| cfg.versions.contains(v))
+                .ok_or(Error::InvalidState)?;
             if datagram.len() < packet::MIN_INITIAL_SIZE || h.dcid.len() < MIN_INITIAL_DCID_LEN {
                 return Err(Error::InvalidState);
             }
@@ -1367,6 +1427,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         };
         self.reinit(cfg, false, now)?;
         self.version = version;
+        self.handshake.first_flight_version = version;
         self.odcid = dcid;
         self.dcid = scid;
         self.handshake.peer_initial_scid = scid;
@@ -1379,7 +1440,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             }
             None => self.handshake.tp_odcid = dcid,
         }
-        self.install_initial_keys(dcid.as_slice());
+        self.install_initial_keys(version);
         self.encode_local_tp();
         self.tls.start_server(random, *x);
         drop(x);
@@ -1455,7 +1516,8 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
     // ---------------------------------------------------------------------
     // Public queries
 
-    /// The selected wire version (v1 for a newly constructed idle connection).
+    /// The QUIC version in use (v1 for a newly constructed idle connection).
+    /// It can change until [`Event::Connected`]: see [`Config::versions`].
     pub fn version(&self) -> Version {
         self.version
     }

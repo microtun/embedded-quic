@@ -14,7 +14,7 @@ fn version_negotiation() {
     d[15..19].copy_from_slice(&[2; 4]);
     assert_eq!(peek(&d), Route::UnsupportedVersion { respond: true });
     let mut out = [0u8; 64];
-    let n = write_version_negotiation(&d, &mut out).unwrap();
+    let n = write_version_negotiation(&[Version::V1, Version::V2], &d, &mut out).unwrap();
     let h = packet::parse_header(&out[..n], 8).unwrap();
     assert_eq!(h.form, HeaderForm::VersionNegotiation);
     assert_eq!(h.dcid, &[2; 4]);
@@ -34,7 +34,7 @@ fn version_negotiation_sets_fixed_bit() {
     let mut out = [0u8; 64];
     for first in 0x80..=0xffu8 {
         d[0] = first;
-        write_version_negotiation(&d, &mut out).unwrap();
+        write_version_negotiation(&[Version::V1], &d, &mut out).unwrap();
         assert_eq!(out[0] & 0xc0, 0xc0, "first byte {first:#04x}");
     }
 }
@@ -270,17 +270,28 @@ mod admission_tests {
 
     #[test]
     fn retry_round_trip_then_handshake() {
-        retry_round_trip(Version::V1);
+        retry_round_trip(Version::V1, &[Version::V1], Version::V1);
     }
 
     #[test]
     fn v2_retry_round_trip_then_handshake() {
-        retry_round_trip(Version::V2);
+        retry_round_trip(Version::V2, &[Version::V2], Version::V2);
     }
 
-    fn retry_round_trip(version: Version) {
+    /// RFC 9369 §4.1: the Retry and the Initial that answers it use the
+    /// original version; the switch happens afterwards.
+    #[test]
+    fn retry_round_trip_then_compatible_version_switch() {
+        let both = &[Version::V2, Version::V1];
+        retry_round_trip(Version::V1, both, Version::V2);
+    }
+
+    fn retry_round_trip(version: Version, offer: &'static [Version], negotiated: Version) {
         extern crate std;
         let (cc, sc) = retry_setup(version);
+        let mut cc = Config { ..*cc };
+        cc.versions = offer;
+        let cc = std::boxed::Box::leak(std::boxed::Box::new(cc));
         let mut client = std::boxed::Box::new(Connection::<1, 64>::new());
         client.connect(cc, Instant(0), counter_rng()).unwrap();
         let mut ep = Endpoint::new(sc, ArrayStore::<u8, 1, 1, 64>::new());
@@ -354,7 +365,11 @@ mod admission_tests {
                 break;
             }
         }
-        assert_eq!(ep.connection(accepted.unwrap()).unwrap().version(), version);
+        assert_eq!(client.version(), negotiated);
+        assert_eq!(
+            ep.connection(accepted.unwrap()).unwrap().version(),
+            negotiated
+        );
         assert!(
             client.is_handshake_confirmed(),
             "client verified retry_source_connection_id"
