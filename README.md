@@ -126,14 +126,12 @@ Linux, UDP loopback, local sender
 | Goodput | 4.31 Mbit/s |
 | Protocol efficiency | 96.62% |
 | Smoothed RTT | 7.65 ms |
-| Local packet loss | 0% |(
+| Local packet loss | 0% |
 | Handshake duration | 872 ms |
 | First flight build time | 7.96 ms |
 | Heap in use after transfer (including Wi-Fi) | 131 KiB |
 
-One might not be impressed by 4.3 Mbit/s, but existing [crypto benchmarks](https://www.oryx-embedded.com/benchmark/espressif/crypto-esp32-c3.html) show that the ESP32-C3 is rather slow at cryptographic operations (even HW accelerated). 
-
-Classic HTTPS/TLS performance is similarly constrained.
+Not particularly fast, but reasonable given the ESP32-C3's relatively poor [cryptographic performance](https://www.oryx-embedded.com/benchmark/espressif/crypto-esp32-c3.html).
 
 ### STM32H753 (ARM Cortex-M7, 480 MHz)
 
