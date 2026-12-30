@@ -373,18 +373,34 @@ impl PacketKey {
         &self.key[..self.cipher.key_len()]
     }
 
-    fn nonce(&self, pn: u64) -> [u8; 12] {
+    fn nonce(&self, path_id: u32, pn: u64) -> [u8; 12] {
         let mut n = self.iv;
-        // RFC 9001 §5.3: XOR the IV with the packet number, left-padded to IV length.
-        for (i, b) in pn.to_be_bytes().iter().enumerate() {
-            n[4 + i] ^= b;
+        // RFC 10069 §2.4: XOR the IV with the 32-bit path ID, two zero bits
+        // and the 62-bit packet number. For path ID 0 this is RFC 9001 §5.3.
+        for (n, b) in n[..4].iter_mut().zip(path_id.to_be_bytes()) {
+            *n ^= b;
+        }
+        for (n, b) in n[4..].iter_mut().zip(pn.to_be_bytes()) {
+            *n ^= b;
         }
         n
     }
 
     /// Encrypt `payload` in place; returns the 16-byte tag to append.
     pub fn seal(&self, pn: u64, header: &[u8], payload: &mut [u8]) -> [u8; TAG_LEN] {
-        let (key, nonce) = (self.key(), self.nonce(pn));
+        self.seal_on_path(0, pn, header, payload)
+    }
+
+    /// [`seal`](Self::seal) for a 1-RTT packet in the packet number space of
+    /// `path_id` (RFC 10069).
+    pub fn seal_on_path(
+        &self,
+        path_id: u32,
+        pn: u64,
+        header: &[u8],
+        payload: &mut [u8],
+    ) -> [u8; TAG_LEN] {
+        let (key, nonce) = (self.key(), self.nonce(path_id, pn));
         match self.cipher {
             PacketCipher::Aes128Gcm => aead_seal::<Aes128Gcm>(key, nonce, header, payload),
             #[cfg(feature = "aes-256-gcm")]
@@ -404,7 +420,20 @@ impl PacketKey {
         payload: &mut [u8],
         tag: &[u8],
     ) -> Result<(), DecryptError> {
-        let (key, nonce) = (self.key(), self.nonce(pn));
+        self.open_on_path(0, pn, header, payload, tag)
+    }
+
+    /// [`open`](Self::open) for a 1-RTT packet in the packet number space of
+    /// `path_id` (RFC 10069).
+    pub fn open_on_path(
+        &self,
+        path_id: u32,
+        pn: u64,
+        header: &[u8],
+        payload: &mut [u8],
+        tag: &[u8],
+    ) -> Result<(), DecryptError> {
+        let (key, nonce) = (self.key(), self.nonce(path_id, pn));
         let tag = tag.try_into().map_err(|_| DecryptError)?;
         match self.cipher {
             PacketCipher::Aes128Gcm => aead_open::<Aes128Gcm>(key, nonce, header, payload, tag),
@@ -766,6 +795,15 @@ mod tests {
                 .open(12345, b"header", &mut payload, &bad)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn rfc10069_nonce_example() {
+        let mut key = DirectionalKeys::from_secret(Version::V1, &[0; 32]).packet;
+        key.iv.copy_from_slice(&h("6b26114b9cba2b63a9e8dd4f"));
+        assert_eq!(key.nonce(3, 54321)[..], h("6b2611489cba2b63a9e8097e")[..]);
+        // Path ID 0 keeps the RFC 9001 nonce.
+        assert_eq!(key.nonce(0, 54321)[..], h("6b26114b9cba2b63a9e8097e")[..]);
     }
 
     #[test]

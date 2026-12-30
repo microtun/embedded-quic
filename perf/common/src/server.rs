@@ -10,7 +10,7 @@ use embassy_net::IpEndpoint;
 use embassy_net::udp::{RecvError, UdpSocket};
 use embassy_time::{Instant, Timer};
 use embedded_quic::{
-    CloseReason, Config, Connection, Error as QuicError, Event, Instant as QuicInstant,
+    CloseReason, Config, Connection, Error as QuicError, Event, Instant as QuicInstant, PathId,
 };
 
 use crate::config::DATAGRAM;
@@ -163,8 +163,11 @@ impl<B: Board, const SLOTS: usize, const WINDOW: usize, const PACKETS: usize>
                 match try_recv(&self.socket, &mut self.rx) {
                     Some(Ok((len, meta))) if meta.endpoint == peer => {
                         counts.received += len as u64;
-                        self.conn
-                            .handle_datagram(quic(now_us()), &mut self.rx[..len]);
+                        self.conn.handle_datagram(
+                            quic(now_us()),
+                            PathId::INITIAL,
+                            &mut self.rx[..len],
+                        );
                         progress = true;
                     }
                     Some(Ok((_, meta))) => {
@@ -239,7 +242,7 @@ impl<B: Board, const SLOTS: usize, const WINDOW: usize, const PACKETS: usize>
                 let len = match pending.take() {
                     Some(len) => len,
                     None => match self.conn.poll_transmit(quic(now_us()), &mut self.tx) {
-                        Some(len) => len,
+                        Some((_, len)) => len,
                         None => break,
                     },
                 };
@@ -340,7 +343,7 @@ impl<B: Board, const SLOTS: usize, const WINDOW: usize, const PACKETS: usize>
             while let Some(Ok((len, meta))) = try_recv(&self.socket, &mut self.rx) {
                 if meta.endpoint == peer {
                     self.conn
-                        .handle_datagram(quic(now_us()), &mut self.rx[..len]);
+                        .handle_datagram(quic(now_us()), PathId::INITIAL, &mut self.rx[..len]);
                 }
             }
             let now = now_us();
@@ -352,7 +355,7 @@ impl<B: Board, const SLOTS: usize, const WINDOW: usize, const PACKETS: usize>
                 self.conn.handle_timeout(quic(now));
             }
             while self.conn.poll_event().is_some() {}
-            while let Some(len) = self.conn.poll_transmit(quic(now_us()), &mut self.tx) {
+            while let Some((_, len)) = self.conn.poll_transmit(quic(now_us()), &mut self.tx) {
                 // Best effort: a lost close is covered by the peer's timeout.
                 let _ = try_send(&self.socket, &self.tx[..len], peer);
             }

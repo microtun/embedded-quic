@@ -37,8 +37,8 @@ impl Timers {
     }
 }
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
-    Connection<'a, S, B, P, D>
+impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
+    Connection<'a, S, B, P, D, M>
 {
     pub(super) fn pto_duration(&self) -> u64 {
         self.recovery
@@ -53,7 +53,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             let t = self
                 .timers
                 .idle_timeout_us
-                .max(self.pto_duration().saturating_mul(3));
+                .max(self.max_pto_duration().saturating_mul(3));
             self.timers.idle_deadline = Some(now.add_us(t));
         }
     }
@@ -62,7 +62,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         self.recovery
             .sent
             .iter()
-            .any(|p| p.used && p.ack_eliciting && p.space == sp)
+            .any(|p| p.used && p.ack_eliciting && self.is_ours(p, sp))
     }
 
     pub(super) fn pto_time_and_space(&self) -> Option<(Instant, PacketSpace)> {
@@ -151,12 +151,8 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             }
         };
         take(self.timers.idle_deadline);
-        if let Some(p) = self.path.candidate {
-            take(Some(p.expires));
-            if !p.mtu_validated && p.attempts < PATH_ATTEMPTS && p.retry_armed {
-                take(Some(p.next_probe));
-            }
-        }
+        take(self.path.candidate.as_ref().map(CandidatePath::timer));
+        take(self.path_timers());
         if self.state == State::Handshake {
             take(self.handshake.deadline);
         }
@@ -203,18 +199,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             }
             _ => {}
         }
-        if self.recovery.pacing_at.is_some_and(|at| now >= at) {
-            self.recovery.pacing_at = None;
-            self.recovery.pacing_credit = PACING_BURST;
-        }
-        if self.path.candidate.is_some_and(|p| now >= p.expires) {
-            self.abandon_candidate(now);
-        }
-        if let Some(p) = self.path.candidate.as_mut()
-            && now >= p.next_probe
-        {
-            p.retry_armed = false;
-        }
+        self.for_each_used_path(|c| c.handle_path_timeout(now));
         if self.timers.idle_deadline.is_some_and(|d| now >= d)
             || (self.state == State::Handshake && self.handshake.deadline.is_some_and(|d| now >= d))
         {
@@ -234,13 +219,6 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         {
             a.prev_rx = None;
         }
-        if self.spaces[Application.index()]
-            .ack_deadline
-            .is_some_and(|d| now >= d)
-        {
-            self.spaces[Application.index()].ack_now = true;
-            self.spaces[Application.index()].ack_deadline = None;
-        }
         if self.state == State::Established
             && self.cfg().keep_alive_ms > 0
             && now
@@ -252,8 +230,36 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         {
             self.timers.keepalive_pending = true;
         }
-        if self.loss_timer().is_some_and(|t| now >= t) {
-            self.on_loss_timeout(now);
+        self.for_each_used_path(|c| {
+            if matches!(c.state, State::Handshake | State::Established)
+                && c.loss_timer().is_some_and(|t| now >= t)
+            {
+                c.on_loss_timeout(now);
+            }
+        });
+        self.service_paths(now);
+    }
+
+    /// Timers of the current path, other than for loss.
+    fn handle_path_timeout(&mut self, now: Instant) {
+        if self.recovery.pacing_at.is_some_and(|at| now >= at) {
+            self.recovery.pacing_at = None;
+            self.recovery.pacing_credit = PACING_BURST;
+        }
+        if self.path.candidate.is_some_and(|p| now >= p.expires) {
+            self.abandon_candidate(now);
+        }
+        if let Some(p) = self.path.candidate.as_mut()
+            && now >= p.next_probe
+        {
+            p.retry_armed = false;
+        }
+        if self.spaces[Application.index()]
+            .ack_deadline
+            .is_some_and(|d| now >= d)
+        {
+            self.spaces[Application.index()].ack_now = true;
+            self.spaces[Application.index()].ack_deadline = None;
         }
     }
 
@@ -273,6 +279,11 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             Some((_, sp)) => sp,
             None => return,
         };
+        if sp == Application && in_flight && self.on_path_pto() {
+            self.recovery.pto_count = self.recovery.pto_count.saturating_add(1);
+            self.recovery.pto_anchor = now;
+            return;
+        }
         if self.recovery.sent.iter().all(|p| p.used) {
             // Fixed memory cannot remember unlimited outstanding probes. Close
             // explicitly instead of deadlocking or falsely declaring packets lost.

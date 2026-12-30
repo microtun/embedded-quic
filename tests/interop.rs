@@ -329,7 +329,7 @@ fn drive<const D: usize>(
         if app(conn, now()) {
             return;
         }
-        while let Some(n) = conn.poll_transmit(now(), &mut buf) {
+        while let Some((_, n)) = conn.poll_transmit(now(), &mut buf) {
             if !loss.drop() {
                 sock.send_to(&buf[..n], peer.unwrap()).unwrap();
             }
@@ -352,7 +352,7 @@ fn drive<const D: usize>(
         if let Ok((n, from)) = sock.recv_from(&mut buf) {
             *peer = Some(from);
             if !loss.drop() {
-                conn.handle_datagram(now(), &mut buf[..n]);
+                conn.handle_datagram(now(), PathId::INITIAL, &mut buf[..n]);
             }
         }
         conn.handle_timeout(now());

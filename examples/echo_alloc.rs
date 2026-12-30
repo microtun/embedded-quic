@@ -8,7 +8,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use embedded_quic::{Config, Connection, Event, Identity, Instant, PeerAuth};
+use embedded_quic::{Config, Connection, Event, Identity, Instant, PathId, PeerAuth};
 use rand::{TryRng, rngs::SysRng};
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, UdpSocket};
@@ -51,7 +51,7 @@ fn pump(conn: &mut Connection<'_>, sock: &UdpSocket, now: Instant) {
     let mut buf = [0u8; 1500];
     loop {
         match sock.recv(&mut buf) {
-            Ok(n) => conn.handle_datagram(now, &mut buf[..n]),
+            Ok(n) => conn.handle_datagram(now, PathId::INITIAL, &mut buf[..n]),
             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
             Err(e) => panic!("UDP receive: {e}"),
         }
@@ -59,7 +59,7 @@ fn pump(conn: &mut Connection<'_>, sock: &UdpSocket, now: Instant) {
     if conn.poll_timeout().is_some_and(|deadline| deadline <= now) {
         conn.handle_timeout(now);
     }
-    while let Some(n) = conn.poll_transmit(now, &mut buf) {
+    while let Some((_, n)) = conn.poll_transmit(now, &mut buf) {
         sock.send(&buf[..n]).unwrap();
     }
 }
@@ -93,7 +93,7 @@ fn main() {
 
     // The first client Initial is passed to accept, not handle_datagram.
     let mut buf = [0u8; 1500];
-    let n = client
+    let (_, n) = client
         .poll_transmit(now(), &mut buf)
         .expect("client Initial");
     client_sock.send(&buf[..n]).unwrap();

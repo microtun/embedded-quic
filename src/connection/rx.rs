@@ -3,35 +3,56 @@
 use super::*;
 use defmt_or_log::{debug, trace};
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
-    Connection<'a, S, B, P, D>
+impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
+    Connection<'a, S, B, P, D, M>
 {
-    /// Process a received UDP datagram. The buffer is decrypted in place.
-    pub fn handle_datagram(&mut self, now: Instant, buf: &mut [u8]) {
-        self.handle_datagram_on_path(now, self.path.active, buf);
-    }
-
-    /// Process a datagram from an application-defined network path. Path IDs
-    /// must uniquely identify the local/remote socket-address pair for the
-    /// lifetime of a validation attempt. The initial path is `PathId::INITIAL`.
-    /// A server can learn a new client path only from authenticated 1-RTT.
-    pub fn handle_datagram_on_path(&mut self, now: Instant, path: PathId, buf: &mut [u8]) {
-        self.handle_datagram_on_path_checked(now, path, buf);
+    /// Process a UDP datagram received on network path `path`. The buffer is
+    /// decrypted in place.
+    ///
+    /// Path IDs are yours to assign, and must uniquely identify the
+    /// local/remote socket-address pair for the lifetime of a validation
+    /// attempt. The one the connection starts on is [`PathId::INITIAL`]; with
+    /// a single path, always pass that. Datagrams from a path the connection
+    /// does not use are dropped, except that a server can learn a new client
+    /// path from authenticated 1-RTT packets.
+    pub fn handle_datagram(&mut self, now: Instant, path: PathId, buf: &mut [u8]) {
+        self.process_datagram(now, path, buf);
     }
 
     // Return true for a processed packet (including an authenticated fatal
     // error or a recognized reset). Routing may try other reset tokens only
     // when ordinary packet processing did not succeed.
-    pub(crate) fn handle_datagram_on_path_checked(
-        &mut self,
-        now: Instant,
-        path: PathId,
-        buf: &mut [u8],
-    ) -> bool {
+    pub(crate) fn process_datagram(&mut self, now: Instant, path: PathId, buf: &mut [u8]) -> bool {
+        let slot = self.route(buf);
+        let processed = self.with_slot(slot, |c| {
+            c.mp.rx_slot = slot as u8;
+            c.handle_datagram_on_slot(now, path, buf)
+        });
+        self.path.rx_path = self.path.active;
+        self.mp.rx_slot = 0;
+        self.service_paths(now);
+        processed
+    }
+
+    /// The slot of the multipath path that a datagram belongs to, which its
+    /// destination connection ID decides (RFC 10069 §3).
+    fn route(&self, buf: &[u8]) -> usize {
+        if !self.mp.enabled {
+            return 0;
+        }
+        match packet::parse_header(buf, LOCAL_CID_LEN) {
+            Ok(h) if h.form == HeaderForm::Short => ConnectionId::new(h.dcid)
+                .and_then(|cid| self.slot_of_local_cid(&cid))
+                .unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    fn handle_datagram_on_slot(&mut self, now: Instant, path: PathId, buf: &mut [u8]) -> bool {
         if self.path.candidate.is_some_and(|p| now >= p.expires) {
             self.abandon_candidate(now);
         }
-        if path != self.path.active
+        if !self.on_active_path(path)
             && (self.is_client
                 || !self.handshake.confirmed
                 || self.state != State::Established
@@ -45,9 +66,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         }
         self.path.rx_path = path;
         self.path.rx_datagram_len = buf.len();
-        let processed = self.receive_datagram(now, buf);
-        self.path.rx_path = self.path.active;
-        processed
+        self.receive_datagram(now, buf)
     }
 
     pub(super) fn receive_datagram(&mut self, now: Instant, buf: &mut [u8]) -> bool {
@@ -63,7 +82,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             self.note_drop(DropReason::TooLarge);
             return false;
         }
-        if self.path.rx_path == self.path.active {
+        if self.rx_on_active_path() {
             self.path.bytes_rx = self.path.bytes_rx.saturating_add(buf.len() as u64);
         }
         let total = buf.len();
@@ -174,7 +193,22 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         {
             return false;
         }
-        let token = if path == self.path.active {
+        let mut found = false;
+        self.for_each_used_path(|c| {
+            found |= c
+                .reset_token(now, path)
+                .is_some_and(|t| crypto::ct_eq(&buf[buf.len() - RESET_TOKEN_LEN..], &t));
+        });
+        if found {
+            self.enter_draining(now, CloseReason::StatelessReset);
+        }
+        found
+    }
+
+    /// The token that a stateless reset arriving on `path` would carry for the
+    /// current multipath path.
+    fn reset_token(&self, now: Instant, path: PathId) -> Option<[u8; RESET_TOKEN_LEN]> {
+        if self.on_active_path(path) {
             self.peer_cids.reset_token
         } else if let Some(p) = self
             .path
@@ -193,12 +227,6 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             }
         } else {
             None
-        };
-        if token.is_some_and(|t| crypto::ct_eq(&buf[buf.len() - RESET_TOKEN_LEN..], &t)) {
-            self.enter_draining(now, CloseReason::StatelessReset);
-            true
-        } else {
-            false
         }
     }
 
@@ -440,6 +468,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             return Ok(());
         }
 
+        let abandoned = self.mp.current().stage == Stage::Abandoned;
         let space = &mut self.spaces[sp.index()];
         let in_order = space.largest_rx.is_none_or(|l| pn == l + 1);
         if let Some(f) = space.rx.insert_evict_low(pn, pn + 1) {
@@ -457,6 +486,11 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             } else if space.ack_deadline.is_none() {
                 space.ack_deadline = Some(now.add_us(MAX_ACK_DELAY_US));
             }
+            // The peer is about to forget an abandoned path (RFC 10069 §3.4.3).
+            space.ack_now |= abandoned;
+        }
+        if sp == Application {
+            self.on_sign_of_life(now);
         }
         // Idle timer restarts on any successfully processed packet.
         self.timers.ack_eliciting_since_rx = false;
@@ -581,6 +615,9 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         match f {
             Frame::Padding | Frame::Ping => {}
             Frame::Datagram { data, frame_len } => self.on_datagram(data, frame_len)?,
+            // An ACK of 1-RTT packets is for path ID 0 (RFC 10069 §2.3), and
+            // so are the two connection ID frames.
+            Frame::Ack(a) if sp == Application => self.on_path_ack(now, 0, &a)?,
             Frame::Ack(a) => self.on_ack(now, sp, &a)?,
             Frame::Crypto { offset, data } => {
                 // A server sends CRYPTO only in the negotiated version, so
@@ -637,10 +674,28 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                 retire_prior_to,
                 cid,
                 reset_token,
-            } => self.on_new_cid(seq, retire_prior_to, cid, reset_token)?,
-            Frame::RetireConnectionId { seq } => self.on_retire_local_cid(seq)?,
+            } => {
+                if let Some(slot) = self.live_slot_of(0)? {
+                    self.with_slot(slot, |c| {
+                        c.on_new_cid(seq, retire_prior_to, cid, reset_token)
+                    })?;
+                }
+            }
+            Frame::RetireConnectionId { seq } => {
+                if let Some(slot) = self.live_slot_of(0)? {
+                    self.with_slot(slot, |c| c.on_retire_local_cid(seq))?;
+                }
+            }
+            Frame::PathAck { .. }
+            | Frame::PathAbandon { .. }
+            | Frame::PathStatus { .. }
+            | Frame::PathNewConnectionId { .. }
+            | Frame::PathRetireConnectionId { .. }
+            | Frame::MaxPathId(_)
+            | Frame::PathsBlocked(_)
+            | Frame::PathCidsBlocked { .. } => self.on_multipath_frame(now, f)?,
             Frame::PathChallenge(d) => {
-                if self.path.rx_path == self.path.active {
+                if self.rx_on_active_path() && self.mp.current().stage != Stage::Abandoned {
                     self.path.response = Some(d);
                 }
             }

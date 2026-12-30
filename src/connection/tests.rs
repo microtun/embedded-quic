@@ -1034,11 +1034,11 @@ fn max_size_datagram_fits_worst_case_header_and_waits_out_an_ack() {
     s.ack_unsent = true;
     s.ack_now = true;
     let mut out = [0u8; MAX_DATAGRAM];
-    let first = c.poll_transmit(Instant(1), &mut out).unwrap();
+    let (_, first) = c.poll_transmit(Instant(1), &mut out).unwrap();
     assert!(first <= MAX_DATAGRAM);
     assert_eq!(c.stats.datagrams_sent, 0, "did not fit beside the ACK");
     assert!(!c.spaces[Application.index()].ack_unsent);
-    let second = c.poll_transmit(Instant(1), &mut out).unwrap();
+    let (_, second) = c.poll_transmit(Instant(1), &mut out).unwrap();
     assert_eq!(second, MAX_DATAGRAM);
     assert_eq!(c.stats.datagrams_sent, 1);
     assert!(c.datagrams.send.is_empty());
@@ -1128,7 +1128,7 @@ fn client_handshake_completes_after_hello_retry_request() {
     let mut now = Instant(1_000);
     client.connect(client_cfg, now, test_rng(1)).unwrap();
     let mut buf = [0u8; 1500];
-    let n = client.poll_transmit(now, &mut buf).unwrap();
+    let (_, n) = client.poll_transmit(now, &mut buf).unwrap();
     server
         .accept(server_cfg, now, &mut buf[..n], None, test_rng(2))
         .unwrap();
@@ -1136,11 +1136,11 @@ fn client_handshake_completes_after_hello_retry_request() {
         if client.is_established() && server.is_handshake_confirmed() {
             break;
         }
-        while let Some(n) = server.poll_transmit(now, &mut buf) {
-            client.handle_datagram(now, &mut buf[..n]);
+        while let Some((_, n)) = server.poll_transmit(now, &mut buf) {
+            client.handle_datagram(now, PathId::INITIAL, &mut buf[..n]);
         }
-        while let Some(n) = client.poll_transmit(now, &mut buf) {
-            server.handle_datagram(now, &mut buf[..n]);
+        while let Some((_, n)) = client.poll_transmit(now, &mut buf) {
+            server.handle_datagram(now, PathId::INITIAL, &mut buf[..n]);
         }
         now = now.add_us(1_000);
         for c in [&mut client, &mut server] {
@@ -1482,9 +1482,9 @@ fn confirmed_handshake_releases_crypto_buffers() {
     let mut buf = [0u8; MAX_DATAGRAM];
     let mut accepted = false;
     for _ in 0..100 {
-        while let Some(n) = client.poll_transmit(now, &mut buf) {
+        while let Some((_, n)) = client.poll_transmit(now, &mut buf) {
             if accepted {
-                server.handle_datagram(now, &mut buf[..n]);
+                server.handle_datagram(now, PathId::INITIAL, &mut buf[..n]);
             } else {
                 server
                     .accept(&server_cfg, now, &mut buf[..n], None, test_rng(2))
@@ -1492,8 +1492,8 @@ fn confirmed_handshake_releases_crypto_buffers() {
                 accepted = true;
             }
         }
-        while let Some(n) = server.poll_transmit(now, &mut buf) {
-            client.handle_datagram(now, &mut buf[..n]);
+        while let Some((_, n)) = server.poll_transmit(now, &mut buf) {
+            client.handle_datagram(now, PathId::INITIAL, &mut buf[..n]);
         }
         if client.handshake.confirmed && server.handshake.confirmed {
             break;
@@ -1539,4 +1539,448 @@ fn confirmed_handshake_releases_crypto_buffers() {
     );
     assert_eq!(client.crypto_rx.capacity(), CRYPTO_RECV);
     assert!(client.crypto_send.written(Initial) > 0);
+}
+
+/// RFC 10069 rules that a well-behaved peer never exercises. End-to-end
+/// behaviour is covered by `tests/multipath.rs`.
+mod multipath {
+    use super::*;
+    extern crate std;
+    use crate::connection::multipath::Stage;
+    use core::mem::size_of;
+    use frame::ty;
+    use std::vec::Vec;
+
+    type Conn = Connection<'static, 1, 64, 48, 0, 2>;
+
+    /// An established connection that accepts and may use path IDs 0 to 2.
+    /// The peer's connection ID for path `i` starts with `i`.
+    fn multipath(is_client: bool) -> Conn {
+        let mut c: Conn = Connection::new();
+        c.allocate_buffers().unwrap();
+        c.cfg = Some(&CFG);
+        c.state = State::Established;
+        c.is_client = is_client;
+        c.handshake.address_validated = true;
+        c.handshake.peer_validated_us = true;
+        c.handshake.confirmed = true;
+        c.handshake.peer_initial_scid = ConnectionId::new(&[0; 8]).unwrap();
+        c.dcid = c.handshake.peer_initial_scid;
+        let suite = crypto::CIPHER_SUITES[0];
+        c.app = Some(AppKeys::new(
+            Version::V1,
+            TrafficSecret::from_slice(suite, &[1; crypto::MAX_HASH_LEN][..suite.hash_len()]),
+            TrafficSecret::from_slice(suite, &[2; crypto::MAX_HASH_LEN][..suite.hash_len()]),
+        ));
+        c.tls.set_complete_for_test(false);
+        c.recovery.cc = Congestion::new(CFG.congestion_control);
+        c.recovery.rtt = Rtt::new(1000);
+        c.scid = ConnectionId::new(&[0xaa; 8]).unwrap();
+        c.init_path_secret(&[7; 32]);
+        c.enable_multipath(Some(2)).unwrap();
+        c.issue_local_cids();
+        for path in 1..=2u8 {
+            frame(&mut c, &new_cid(path.into(), 0, path)).unwrap();
+        }
+        c
+    }
+
+    fn encode(varints: &[u64], tail: &[u8]) -> Vec<u8> {
+        let mut buf = [0; 80];
+        let mut w = Writer::new(&mut buf);
+        for &v in varints {
+            w.varint(v).unwrap();
+        }
+        w.bytes(tail).unwrap();
+        w.written().to_vec()
+    }
+
+    fn new_cid(path: u64, seq: u64, cid: u8) -> Vec<u8> {
+        let mut tail = [cid; 1 + 8 + RESET_TOKEN_LEN];
+        tail[0] = 8;
+        encode(&[ty::PATH_NEW_CONNECTION_ID, path, seq, 0], &tail)
+    }
+
+    fn frame(c: &mut Conn, payload: &[u8]) -> Result<bool, TransportError> {
+        c.process_frames(Instant(1000), Application, payload)
+            .map_err(|e| match e {
+                PacketError::Fatal(e) => e,
+                PacketError::Drop(d) => panic!("{d:?}"),
+            })
+    }
+
+    fn slot_with(c: &Conn, id: u32) -> Option<usize> {
+        (0..3).find(|&s| c.mp.meta(s).id == id)
+    }
+
+    /// Skip validation of path `id`, opened by this client.
+    fn open(c: &mut Conn, id: u32) {
+        for slot in 0..3 {
+            for cid in c.local_ids_mut(slot).iter_mut().flatten() {
+                cid.pending = Pending::Acked;
+            }
+        }
+        assert_eq!(
+            c.open_path(Instant(0), PathId(id as u64)),
+            Ok(MultipathId(id))
+        );
+        c.with_slot(id as usize, |c| {
+            c.path.candidate = None;
+            c.on_path_validated(Some(2000));
+        });
+        assert_eq!(c.poll_event(), Some(Event::PathOpened(MultipathId(id))));
+    }
+
+    #[test]
+    fn frames_need_negotiation_and_1rtt() {
+        let mut single = established();
+        let mut disabled = multipath(true);
+        disabled.mp.reset();
+        for payload in [
+            encode(&[ty::PATH_ACK, 0, 0, 0, 0, 0], &[]),
+            encode(&[ty::PATH_ABANDON, 0, 0], &[]),
+            encode(&[ty::MAX_PATH_ID, 5], &[]),
+        ] {
+            let e = match single.process_frames(Instant(0), Application, &payload) {
+                Err(PacketError::Fatal(e)) => e,
+                _ => panic!("accepted"),
+            };
+            // Exactly like any other unknown frame type.
+            assert_eq!(e.code, code::FRAME_ENCODING_ERROR);
+            let e = frame(&mut disabled, &payload).unwrap_err();
+            assert_eq!(e.code, code::FRAME_ENCODING_ERROR);
+            let mut c = multipath(true);
+            let e = match c.process_frames(Instant(0), Handshake, &payload) {
+                Err(PacketError::Fatal(e)) => e,
+                _ => panic!("accepted"),
+            };
+            assert_eq!(e.code, code::PROTOCOL_VIOLATION);
+        }
+    }
+
+    #[test]
+    fn unnegotiated_multipath_issues_no_extra_cids() {
+        let mut c: Conn = Connection::new();
+        c.cfg = Some(&CFG);
+        c.init_path_secret(&[7; 32]);
+        c.enable_multipath(None).unwrap();
+        c.issue_local_cids();
+        assert_eq!(c.local_ids_mut(0).iter().flatten().count(), 2);
+        assert_eq!(c.local_ids_mut(1).iter().flatten().count(), 0);
+    }
+
+    #[test]
+    fn zero_length_cid_with_multipath_is_a_violation() {
+        let mut c: Conn = Connection::new();
+        c.cfg = Some(&CFG);
+        assert_eq!(
+            c.enable_multipath(Some(1)).unwrap_err().code,
+            code::PROTOCOL_VIOLATION
+        );
+        // Fine if either side did not ask for multipath.
+        assert!(c.enable_multipath(None).is_ok());
+        assert!(established().enable_multipath(Some(1)).is_ok());
+    }
+
+    #[test]
+    fn path_ids_above_our_limit_are_violations() {
+        let above = |t: u64, rest: &[u64]| {
+            let mut v = std::vec![t, 3];
+            v.extend_from_slice(rest);
+            encode(&v, &[])
+        };
+        for payload in [
+            above(ty::PATH_ACK, &[0, 0, 0, 0]),
+            above(ty::PATH_ABANDON, &[0]),
+            above(ty::PATH_STATUS_BACKUP, &[0]),
+            above(ty::PATH_STATUS_AVAILABLE, &[0]),
+            new_cid(3, 0, 9),
+            above(ty::PATH_RETIRE_CONNECTION_ID, &[0]),
+            above(ty::PATHS_BLOCKED, &[]),
+            above(ty::PATH_CIDS_BLOCKED, &[0]),
+            // One connection ID was issued for path 1, so 1 is next.
+            encode(&[ty::PATH_CIDS_BLOCKED, 1, 2], &[]),
+            encode(&[ty::PATH_RETIRE_CONNECTION_ID, 1, 1], &[]),
+            // Below the peer's initial_max_path_id, or beyond 32 bits.
+            encode(&[ty::MAX_PATH_ID, 1], &[]),
+            encode(&[ty::MAX_PATH_ID, 1 << 32], &[]),
+            // Nothing was sent on path 1.
+            encode(&[ty::PATH_ACK, 1, 0, 0, 0, 0], &[]),
+        ] {
+            let mut c = multipath(true);
+            let e = frame(&mut c, &payload).unwrap_err();
+            assert_eq!(e.code, code::PROTOCOL_VIOLATION, "{payload:02x?}");
+            assert_ne!(e.frame_type, 0);
+        }
+        let mut c = multipath(true);
+        for payload in [
+            encode(&[ty::PATHS_BLOCKED, 2], &[]),
+            encode(&[ty::PATH_CIDS_BLOCKED, 1, 1], &[]),
+            encode(&[ty::MAX_PATH_ID, 9], &[]),
+            encode(&[ty::MAX_PATH_ID, 4], &[]), // reordered
+            encode(&[ty::PATH_STATUS_BACKUP, 2, 0], &[]), // not in use yet
+        ] {
+            assert_eq!(frame(&mut c, &payload), Ok(true), "{payload:02x?}");
+        }
+    }
+
+    #[test]
+    fn cids_and_tokens_are_unique_across_paths() {
+        // Path 1 has the connection ID and token made of ones.
+        let mut c = multipath(true);
+        let e = frame(&mut c, &new_cid(2, 1, 1)).unwrap_err();
+        assert_eq!(e.code, code::PROTOCOL_VIOLATION);
+        // A retransmission is not reuse.
+        assert_eq!(frame(&mut multipath(true), &new_cid(1, 0, 1)), Ok(true));
+        // The limit of two is per path.
+        let mut c = multipath(true);
+        frame(&mut c, &new_cid(1, 1, 11)).unwrap();
+        frame(&mut c, &new_cid(2, 1, 12)).unwrap();
+        let e = frame(&mut c, &new_cid(1, 2, 13)).unwrap_err();
+        assert_eq!(e.code, code::CONNECTION_ID_LIMIT_ERROR);
+        // Our own are distinct as well.
+        let mut ours = Vec::new();
+        for slot in 0..3 {
+            ours.extend(c.local_ids_mut(slot).iter().flatten().map(|c| c.cid));
+        }
+        assert_eq!(ours.len(), 2 + 1 + 1);
+        for (i, a) in ours.iter().enumerate() {
+            assert!(c.accepts_local_cid(a));
+            assert!(!ours[..i].contains(a));
+        }
+    }
+
+    #[test]
+    fn retire_prior_to_is_per_path() {
+        let mut c = multipath(true);
+        open(&mut c, 1);
+        // Retires sequence number 0 on path 1 only.
+        let mut tail = [21; 1 + 8 + RESET_TOKEN_LEN];
+        tail[0] = 8;
+        let f = encode(&[ty::PATH_NEW_CONNECTION_ID, 1, 1, 1], &tail);
+        frame(&mut c, &f).unwrap();
+        c.with_slot(1, |c| {
+            assert_eq!(c.dcid.as_slice(), [21; 8]);
+            assert_eq!(c.peer_cids.retire_queue.front(), Some(&0));
+        });
+        c.with_slot(2, |c| assert_eq!(c.dcid.as_slice(), [2; 8]));
+        assert_eq!(c.dcid.as_slice(), [0; 8]);
+    }
+
+    #[test]
+    fn stale_status_is_ignored() {
+        let mut c = multipath(true);
+        open(&mut c, 1);
+        let peer = |c: &Conn| c.path_stats(MultipathId(1)).unwrap().peer_status;
+        assert_eq!(peer(&c), None);
+        frame(&mut c, &encode(&[ty::PATH_STATUS_BACKUP, 1, 5], &[])).unwrap();
+        assert_eq!(peer(&c), Some(PathStatus::Backup));
+        for seq in [4, 5] {
+            frame(&mut c, &encode(&[ty::PATH_STATUS_AVAILABLE, 1, seq], &[])).unwrap();
+            assert_eq!(peer(&c), Some(PathStatus::Backup));
+        }
+        frame(&mut c, &encode(&[ty::PATH_STATUS_AVAILABLE, 1, 6], &[])).unwrap();
+        assert_eq!(peer(&c), Some(PathStatus::Available));
+        // Sequence numbers are per path.
+        frame(&mut c, &encode(&[ty::PATH_STATUS_BACKUP, 0, 0], &[])).unwrap();
+        assert_eq!(
+            c.path_stats(MultipathId(0)).unwrap().peer_status,
+            Some(PathStatus::Backup)
+        );
+    }
+
+    #[test]
+    fn only_the_latest_status_is_retransmitted() {
+        let mut c = multipath(true);
+        open(&mut c, 1);
+        let send = |c: &mut Conn| {
+            let mut buf = [0; 256];
+            let mut rec = SentPacket::EMPTY;
+            let mut w = Writer::new(&mut buf);
+            c.write_path_frames(&mut w, &mut rec);
+            rec.used = true;
+            (rec, w.written().to_vec())
+        };
+        c.set_path_status(MultipathId(1), PathStatus::Backup)
+            .unwrap();
+        let (first, bytes) = send(&mut c);
+        assert_eq!(bytes, encode(&[ty::PATH_STATUS_BACKUP, 1, 0], &[]));
+        c.recovery.sent[0] = first;
+        c.set_path_status(MultipathId(1), PathStatus::Available)
+            .unwrap();
+        let (second, bytes) = send(&mut c);
+        assert_eq!(bytes, encode(&[ty::PATH_STATUS_AVAILABLE, 1, 1], &[]));
+        c.recovery.sent[1] = second;
+        c.on_packet_lost(0);
+        assert!(send(&mut c).1.is_empty());
+        c.on_packet_lost(1);
+        assert_eq!(send(&mut c).1, bytes);
+    }
+
+    #[test]
+    fn abandoning_the_last_path_closes_on_it() {
+        let mut c = multipath(false);
+        let now = Instant(1000);
+        frame(&mut c, &encode(&[ty::PATH_ABANDON, 0, 0x3e76], &[])).unwrap();
+        assert!(c.is_established());
+        c.service_paths(now);
+        let reason = c.close_reason().unwrap();
+        assert!(matches!(reason, CloseReason::LocalError(e) if e.code == code::NO_VIABLE_PATH));
+        let mut out = [0; MAX_DATAGRAM];
+        let (path, n) = c.poll_transmit(now, &mut out).unwrap();
+        assert_eq!(path, PathId::INITIAL);
+        assert!(n > 0);
+        assert_eq!(c.poll_transmit(now, &mut out), None);
+    }
+
+    #[test]
+    fn abandoned_path_drains_then_yields_its_slot() {
+        let mut c = multipath(true);
+        open(&mut c, 1);
+        // Something is in flight on path 1, and packets to acknowledge.
+        c.with_slot(1, |c| {
+            c.spaces[Application.index()].next_pn = 1;
+            c.spaces[Application.index()].rx.insert(0, 3);
+            c.spaces[Application.index()].ack_unsent = true;
+            c.recovery.sent[0].used = true;
+            c.recovery.sent[0].space = Application;
+            c.recovery.sent[0].path = 1;
+            c.recovery.sent[0].ack_eliciting = true;
+            c.recovery.cc.on_sent(1200);
+        });
+        c.with_slot(1, |c| c.peer_cids.reset_token = Some([9; RESET_TOKEN_LEN]));
+        let mut reset = [0x40; 32];
+        reset[32 - RESET_TOKEN_LEN..].fill(9);
+
+        frame(&mut c, &encode(&[ty::PATH_ABANDON, 1, 0x3e], &[])).unwrap();
+        assert_eq!(
+            c.poll_event(),
+            Some(Event::PathClosed {
+                id: MultipathId(1),
+                code: code::APPLICATION_ABANDON_PATH
+            })
+        );
+        // Nothing in flight, the peer's reset token is void (§3.4.1), and
+        // its late frames for the path are ignored, not errors (§4).
+        assert!(!c.recovery.sent[0].used);
+        assert!(!c.try_stateless_reset(Instant(1000), PathId(1), &reset));
+        for late in [
+            encode(&[ty::PATH_ACK, 1, 0, 0, 0, 0], &[]),
+            encode(&[ty::PATH_ABANDON, 1, 0], &[]),
+            encode(&[ty::PATH_STATUS_BACKUP, 1, 0], &[]),
+            new_cid(1, 7, 77),
+        ] {
+            frame(&mut c, &late).unwrap();
+        }
+        assert_eq!(c.poll_event(), None);
+
+        // The reply goes out on path 0, with the ACK that path 1 owes (§3.4.3).
+        let mut out = [0; MAX_DATAGRAM];
+        let mut rec = SentPacket::EMPTY;
+        let mut w = Writer::new(&mut out);
+        assert!(c.ack_due(Application));
+        c.write_orphan_acks(Instant(1000), &mut w);
+        c.write_path_frames(&mut w, &mut rec);
+        let mut r = Reader::new(w.written());
+        assert!(matches!(
+            frame::parse(&mut r).unwrap().0,
+            Frame::PathAck { path: 1, ack } if ack.largest == 2
+        ));
+        assert!(matches!(
+            frame::parse(&mut r).unwrap().0,
+            Frame::PathAbandon { path: 1, code: 0 }
+        ));
+        assert!(r.is_empty());
+
+        // The slot is free once the reply is acknowledged and the drain over.
+        let late = Instant(u64::MAX / 2);
+        c.service_paths(late);
+        assert_eq!(c.mp.meta(1).stage, Stage::Abandoned);
+        c.settle_path_frames(&rec, false);
+        assert!(c.path_frames_pending(), "a lost PATH_ABANDON is repeated");
+        c.settle_path_frames(&rec, true);
+        c.service_paths(Instant(1001));
+        assert_eq!(c.mp.meta(1).stage, Stage::Abandoned);
+        c.service_paths(late);
+        assert_eq!(c.mp.meta(1).stage, Stage::Unused);
+        assert_eq!(slot_with(&c, 1), None);
+        assert_eq!(slot_with(&c, 3), Some(1));
+        // The new path ID starts from scratch, and 1 is ignored from now on.
+        c.with_slot(1, |c| {
+            assert_eq!(c.spaces[Application.index()].next_pn, 0);
+            assert!(c.spaces[Application.index()].rx.is_empty());
+        });
+        frame(&mut c, &encode(&[ty::PATH_ACK, 1, 0, 0, 0, 0], &[])).unwrap();
+        // The peer hears of it, but we issue nothing it cannot accept yet.
+        let mut w = Writer::new(&mut out);
+        let mut rec = SentPacket::EMPTY;
+        c.write_path_frames(&mut w, &mut rec);
+        assert_eq!(w.written(), encode(&[ty::MAX_PATH_ID, 3], &[]));
+        assert_eq!(c.local_ids_mut(1).iter().flatten().count(), 0);
+        frame(&mut c, &encode(&[ty::MAX_PATH_ID, 3], &[])).unwrap();
+        assert_eq!(c.local_ids_mut(1).iter().flatten().count(), 1);
+    }
+
+    #[test]
+    fn late_ack_for_a_reused_slot_does_not_touch_the_new_path() {
+        let mut c = multipath(true);
+        open(&mut c, 1);
+        // A packet on path 0 carries a connection ID and a status for path 1.
+        let mut rec = SentPacket::EMPTY;
+        rec.used = true;
+        rec.space = Application;
+        rec.ctrl = ctrl::NEW_CID | ctrl::RETIRE_CID;
+        rec.new_cid_slot = 1;
+        rec.retire_slot = 1;
+        rec.status = 1 << 1;
+        c.recovery.sent[0] = rec;
+        frame(&mut c, &encode(&[ty::PATH_ABANDON, 1, 0], &[])).unwrap();
+        let p = &c.recovery.sent[0];
+        assert!(p.used && p.ctrl == 0 && p.status == 0);
+        c.on_packet_lost(0);
+        assert!(!c.cid_frames_pending());
+    }
+
+    #[test]
+    fn swapping_slots_is_lossless() {
+        let mut c = multipath(true);
+        for slot in 0..3 {
+            c.with_slot(slot, |c| {
+                c.spaces[Application.index()].next_pn = 10 + slot as u64;
+                c.recovery.rtt.smoothed = 100 + slot as u64;
+                c.app.as_mut().unwrap().rx_phase_first_pn = 1000 + slot as u64;
+            });
+        }
+        let check = |c: &Conn, slot: usize| {
+            assert_eq!(c.spaces[Application.index()].next_pn, 10 + slot as u64);
+            assert_eq!(c.recovery.rtt.smoothed, 100 + slot as u64);
+            let first = c.app.as_ref().unwrap().rx_phase_first_pn;
+            assert_eq!(first, 1000 + slot as u64);
+            assert_eq!(c.path_id(), slot as u32);
+        };
+        // Nested in every order, as when a frame on one path is about another.
+        for a in 0..3 {
+            for b in 0..3 {
+                for d in 0..3 {
+                    c.with_slot(a, |c| {
+                        c.with_slot(b, |c| {
+                            c.with_slot(d, |c| check(c, d));
+                            check(c, b);
+                        });
+                        check(c, a);
+                    });
+                    check(&c, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_additional_path_has_a_small_fixed_cost() {
+        let none = size_of::<Connection<'static, 4, 2048, 48, 0, 0>>();
+        let one = size_of::<Connection<'static, 4, 2048, 48, 0, 1>>();
+        let two = size_of::<Connection<'static, 4, 2048, 48, 0, 2>>();
+        assert_eq!(two - one, one - none, "only the per-path state grows");
+        assert!(one - none < 2048, "{} bytes per path", one - none);
+    }
 }

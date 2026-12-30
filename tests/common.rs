@@ -104,7 +104,7 @@ impl<const S: usize, const B: usize, const P: usize, const DC: usize, const DS: 
     pub fn step(&mut self) -> bool {
         let mut buf = [0u8; 1500];
         let mut moved = false;
-        while let Some(n) = self.client.poll_transmit(self.now, &mut buf) {
+        while let Some((_, n)) = self.client.poll_transmit(self.now, &mut buf) {
             moved = true;
             self.counter += 1;
             self.datagrams += 1;
@@ -118,11 +118,12 @@ impl<const S: usize, const B: usize, const P: usize, const DC: usize, const DS: 
                     .unwrap();
                 self.accepted = true;
             } else {
-                self.server.handle_datagram(self.now, &mut d);
+                self.server
+                    .handle_datagram(self.now, PathId::INITIAL, &mut d);
             }
         }
         if self.accepted {
-            while let Some(n) = self.server.poll_transmit(self.now, &mut buf) {
+            while let Some((_, n)) = self.server.poll_transmit(self.now, &mut buf) {
                 moved = true;
                 self.counter += 1;
                 self.datagrams += 1;
@@ -130,7 +131,8 @@ impl<const S: usize, const B: usize, const P: usize, const DC: usize, const DS: 
                     continue;
                 }
                 let mut d = buf[..n].to_vec();
-                self.client.handle_datagram(self.now, &mut d);
+                self.client
+                    .handle_datagram(self.now, PathId::INITIAL, &mut d);
             }
         }
         moved

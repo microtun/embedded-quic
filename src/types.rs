@@ -106,6 +106,27 @@ impl PathId {
     pub const INITIAL: Self = Self(0);
 }
 
+/// Identifies one of several simultaneous paths of a connection (RFC 10069).
+///
+/// Both endpoints know a path by the same ID. The initial path has ID 0, and
+/// IDs are never reused within a connection. Not to be confused with
+/// [`PathId`], your own name for a pair of network addresses: a path keeps its
+/// ID when it migrates to other addresses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct MultipathId(pub u32);
+
+/// How a path should be used (RFC 10069 §3.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum PathStatus {
+    /// Use the path along with the other available ones.
+    #[default]
+    Available,
+    /// Use the path only if no available one works.
+    Backup,
+}
+
 /// QUIC transport error codes (RFC 9000 §20.1).
 pub mod code {
     pub const NO_ERROR: u64 = 0x0;
@@ -127,6 +148,15 @@ pub mod code {
     pub const NO_VIABLE_PATH: u64 = 0x10;
     /// RFC 9368 §10.2.
     pub const VERSION_NEGOTIATION_ERROR: u64 = 0x11;
+    // PATH_ABANDON reasons (RFC 10069 §4.2.1).
+    /// The path was abandoned at the application's request.
+    pub const APPLICATION_ABANDON_PATH: u64 = 0x3e;
+    /// Not enough resources to maintain the path.
+    pub const PATH_RESOURCE_LIMIT_REACHED: u64 = 0x3e75;
+    /// The path is unstable or performs poorly, or failed validation.
+    pub const PATH_UNSTABLE_OR_POOR: u64 = 0x3e76;
+    /// The peer provided no connection ID for the path.
+    pub const NO_CID_AVAILABLE_FOR_PATH: u64 = 0x3e77;
     /// TLS alerts are carried as `CRYPTO_ERROR + alert`.
     pub const CRYPTO_ERROR: u64 = 0x100;
 }

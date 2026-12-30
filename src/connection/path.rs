@@ -1,4 +1,5 @@
-//! Path validation, migration and local connection IDs.
+//! Path validation, migration and local connection IDs. All of it concerns the
+//! current path; see `multipath` for connections with several.
 
 use super::*;
 
@@ -56,13 +57,14 @@ impl Drop for PathState {
     }
 }
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
-    Connection<'a, S, B, P, D>
+impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
+    Connection<'a, S, B, P, D, M>
 {
     /// Connection IDs under which datagrams for this connection may arrive.
     /// Includes the two issued IDs and the server's original DCID (for
     /// routing late Initials to the existing connection rather than accepting again).
-    /// Empty entries are unused; prefer `accepts_local_cid` for routing.
+    /// Empty entries are unused; prefer `accepts_local_cid` for routing, which
+    /// also covers the connection IDs of additional multipath paths.
     pub fn local_cids(&self) -> [ConnectionId; 3] {
         [
             self.path.local_ids[0].map_or(ConnectionId::EMPTY, |c| c.cid),
@@ -76,15 +78,19 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
     }
 
     pub fn accepts_local_cid(&self, cid: &ConnectionId) -> bool {
-        !cid.is_empty() && self.local_cids().contains(cid)
+        !cid.is_empty()
+            && (self.local_cids().contains(cid) || self.slot_of_local_cid(cid).is_some())
     }
 
-    /// The path currently used for ordinary traffic.
+    /// The network path currently used for ordinary traffic. With several
+    /// multipath paths, that of the initial one or, once it is abandoned, of
+    /// the one that data prefers; see [`path_stats`](Self::path_stats) for
+    /// the others.
     pub fn active_path(&self) -> PathId {
-        self.path.active
+        self.primary_network_path()
     }
 
-    /// A path undergoing validation, if any.
+    /// The network path that the initial path is migrating to, if any.
     pub fn candidate_path(&self) -> Option<PathId> {
         self.path.candidate.map(|p| p.id)
     }
@@ -95,17 +101,22 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             && self.state == State::Established
             && self.handshake.confirmed
             && !self.path.peer_disable_migration
+            && self.mp.current().stage == Stage::Open
             && self.peer_cids.spare.is_some()
             && self.path.candidate.is_none()
             && (self.peer_cids.retire_outstanding as usize) < RETIRE_LIMIT
     }
 
     /// Switch a confirmed client to a new local network path (same server).
-    /// The caller must route `poll_transmit_on_path` by its returned path ID
-    /// and supply the actual ingress path to `handle_datagram_on_path`.
+    /// From here on, [`poll_transmit`](Self::poll_transmit) returns `path`;
+    /// pass it to [`handle_datagram`](Self::handle_datagram) for what arrives
+    /// there.
     /// The new path ID must be distinct from the current one. The peer must
     /// permit active migration and have provided an unused connection ID.
     /// This is a break-before-make switch; no socket is opened by this crate.
+    /// With multipath it moves the initial path. Prefer
+    /// [`open_path`](Self::open_path) and then
+    /// [`abandon_path`](Self::abandon_path), which leaves no gap.
     pub fn migrate(&mut self, now: Instant, path: PathId) -> Result<(), Error> {
         if path == self.path.active || !self.can_migrate() {
             return Err(Error::InvalidState);
@@ -146,21 +157,19 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             return;
         }
         let seq = self.path.next_local_cid;
+        // Unique for each path ID and sequence number. The initial path's
+        // context, without a path ID, is shorter than any other.
+        let mut context = [0u8; 12];
+        context[..4].copy_from_slice(&self.path_id().to_be_bytes());
+        context[4..].copy_from_slice(&seq.to_be_bytes());
+        let context = &context[if self.path_id() == 0 { 4 } else { 0 }..];
         let mut bytes = [0u8; LOCAL_CID_LEN + RESET_TOKEN_LEN];
-        crypto::hkdf_expand_label(
-            &self.path.secret,
-            b"quic local cid",
-            &seq.to_be_bytes(),
-            &mut bytes,
-        );
+        crypto::hkdf_expand_label(&self.path.secret, b"quic local cid", context, &mut bytes);
         let cid = ConnectionId::new(&bytes[..LOCAL_CID_LEN]).unwrap();
         let mut token = [0; RESET_TOKEN_LEN];
         token.copy_from_slice(&bytes[LOCAL_CID_LEN..]);
         // Never introduce ambiguous routing within this connection.
-        if cid == self.scid
-            || cid == self.odcid
-            || self.path.local_ids.iter().flatten().any(|c| c.cid == cid)
-        {
+        if cid == self.scid || cid == self.odcid || self.slot_of_local_cid(&cid).is_some() {
             bytes.zeroize();
             return;
         }
@@ -212,22 +221,9 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
     pub(super) fn reset_path_recovery(&mut self, now: Instant) {
         // Preserve streams and packet number spaces, but requeue old-path data
         // and discard old-path RTT/congestion history.
-        for i in 0..P {
-            if self.recovery.sent[i].used {
-                self.on_packet_lost(i);
-            }
-        }
-        self.recovery.cc = Congestion::new(self.cfg().congestion_control);
-        self.recovery.pacing_at = None;
-        self.recovery.pacing_credit = PACING_BURST;
+        self.requeue_path_packets();
         self.timers.keepalive_pending = false;
-        self.recovery.rtt = Rtt::new(self.cfg().initial_rtt_ms * 1000);
-        self.recovery.pto_count = 0;
-        self.recovery.pto_anchor = now;
-        self.recovery.ack_history.clear();
-        self.recovery.ack_history_floor = None;
-        self.recovery.first_rtt_sample_at = None;
-        self.recovery.lost_run_start = None;
+        self.reset_congestion(now);
         for s in &mut self.spaces {
             s.loss_time = None;
             s.probes = 0;
@@ -236,6 +232,21 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         self.timers.last_ack_eliciting_tx = now;
         self.reset_idle(now);
     }
+
+    /// Start with fresh RTT and congestion state on the current path.
+    pub(super) fn reset_congestion(&mut self, now: Instant) {
+        self.recovery.cc = Congestion::new(self.cfg().congestion_control);
+        self.recovery.pacing_at = None;
+        self.recovery.pacing_credit = PACING_BURST;
+        self.recovery.rtt = Rtt::new(self.cfg().initial_rtt_ms * 1000);
+        self.recovery.pto_count = 0;
+        self.recovery.pto_anchor = now;
+        self.recovery.ack_history.clear();
+        self.recovery.ack_history_floor = None;
+        self.recovery.first_rtt_sample_at = None;
+        self.recovery.lost_run_start = None;
+    }
+
     /// Learn path information only after AEAD authentication, duplicate checks,
     /// and successful frame processing. Probing frames alone never migrate a
     /// remote peer. Track the highest non-probing PN across all paths.
@@ -246,14 +257,24 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         pn: u64,
         payload: &[u8],
     ) -> Result<(), TransportError> {
-        let remote = self.path.rx_path != self.path.active;
+        if self.mp.current().stage == Stage::Abandoned {
+            return Ok(());
+        }
+        let remote = !self.rx_on_active_path();
+        // Server: the client is opening this path. It has no address to fall
+        // back on, so there is nothing to migrate from: any packet will do.
+        let opening = !self.mp.current().bound;
+        let mut validated_rtt = None;
         let mut non_probing = false;
         let mut challenge = None;
         let mut r = Reader::new(payload);
         while !r.is_empty() {
             match frame::parse(&mut r)?.0 {
                 Frame::PathChallenge(d) => challenge = Some(d),
-                Frame::Padding | Frame::PathResponse(_) | Frame::NewConnectionId { .. } => {}
+                Frame::Padding
+                | Frame::PathResponse(_)
+                | Frame::NewConnectionId { .. }
+                | Frame::PathNewConnectionId { .. } => {}
                 _ => non_probing = true,
             }
         }
@@ -264,7 +285,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                     self.path.rx_path,
                     false,
                     dcid,
-                    dcid != self.path.active_rx_cid,
+                    !opening && dcid != self.path.active_rx_cid,
                     now,
                     self.path_interval(),
                 ));
@@ -274,10 +295,13 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                 if challenge.is_some() {
                     p.response = challenge;
                 }
-                if newest {
+                if newest || opening {
                     p.migrate = true;
                     p.incoming_cid = dcid;
                 }
+            }
+            if opening {
+                self.mp.current_mut().stage = Stage::Opening;
             }
         } else if newest {
             self.path.active_rx_cid = dcid;
@@ -296,10 +320,15 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             let mut r = Reader::new(payload);
             while !r.is_empty() {
                 if let Frame::PathResponse(d) = frame::parse(&mut r)?.0 {
-                    for (token, padded) in p.tokens.iter().flatten() {
+                    for (i, (token, padded)) in p.tokens.iter().flatten().enumerate() {
                         if crypto::ct_eq(&d, token) {
                             p.reachable = true;
                             p.mtu_validated |= *padded;
+                            if i + 1 == p.attempts {
+                                // `next_probe` is one interval after the last.
+                                let left = p.next_probe.since(now);
+                                validated_rtt = p.interval.checked_sub(left);
+                            }
                         }
                     }
                 }
@@ -324,13 +353,26 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                 self.path.response = p.response;
                 self.handshake.address_validated = true;
                 self.reset_path_recovery(now);
+            } else if self.path.response.is_none() {
+                self.path.response = p.response;
             }
             self.path.candidate = None;
+            self.on_path_validated(validated_rtt);
+        }
+        // Until a path is validated, only `poll_path_probe` sends on it.
+        if self.mp.current().stage == Stage::Opening
+            && let Some(p) = self.path.candidate.as_mut()
+            && let Some(d) = self.path.response.take()
+        {
+            p.response = Some(d);
         }
         Ok(())
     }
 
     pub(super) fn abandon_candidate(&mut self, now: Instant) {
+        if self.mp.current().stage == Stage::Opening {
+            return self.on_open_failed(now);
+        }
         if let Some(p) = self.path.candidate.take() {
             // A CID used to probe a different remote address cannot be
             // reused for a subsequent candidate, even if validation failed.
@@ -357,6 +399,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         {
             return None;
         }
+        let path_id = self.path_id();
         let app = self.app.as_ref()?;
         if app.tx_phase_count >= AEAD_CONFIDENTIALITY_LIMIT - 1 {
             return None;
@@ -371,6 +414,10 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         } else {
             self.dcid
         };
+        // The peer opened a path, but its connection ID for it is yet to come.
+        if dcid.is_empty() && self.mp.current().stage == Stage::Opening {
+            return None;
+        }
         let pn = self.spaces[Application.index()].next_pn;
         if pn > crate::codec::VARINT_MAX {
             return None;
@@ -445,7 +492,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             let remaining = w.remaining();
             w.skip(remaining).ok()?;
         }
-        tag.copy_from_slice(&app.tx.seal(pn, header, payload));
+        tag.copy_from_slice(&app.tx.seal_on_path(path_id, pn, header, payload));
         packet::protect_header(&mut out[..total], hdr_len - pnl, pnl, &app.tx_hp);
         self.spaces[Application.index()].next_pn += 1;
         let app = self.app.as_mut().unwrap();

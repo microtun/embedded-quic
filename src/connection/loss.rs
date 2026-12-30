@@ -5,8 +5,8 @@ use super::*;
 /// Flag above any packet size in the per-ACK growth list.
 const ACK_GROWS: u32 = 1 << 16;
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
-    Connection<'a, S, B, P, D>
+impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
+    Connection<'a, S, B, P, D, M>
 {
     pub(super) fn on_ack(
         &mut self,
@@ -31,7 +31,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         for (lo, hi) in a.ranges() {
             for i in 0..P {
                 let p = &self.recovery.sent[i];
-                if p.used && p.space == sp && p.pn >= lo && p.pn <= hi {
+                if p.used && self.is_ours(p, sp) && p.pn >= lo && p.pn <= hi {
                     if p.pn == a.largest {
                         largest_newly = Some(p.time);
                     }
@@ -46,7 +46,8 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         }
         if let Some(t) = largest_newly
             && any_new_eliciting
-            && self.path.rx_path == self.path.active
+            // Not from an address still being validated.
+            && (self.mp.rx_slot as usize != self.mp.cur() || self.rx_on_active_path())
         {
             if self.recovery.first_rtt_sample_at.is_none() {
                 self.recovery.first_rtt_sample_at = Some(now);
@@ -58,6 +59,12 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             } else {
                 0
             };
+            // The ACK of a multipath packet can take any path. If it now takes
+            // another one, start over with the minimum RTT (RFC 10069 §5.4).
+            if self.recovery.min_rtt_slot != self.mp.rx_slot {
+                self.recovery.min_rtt_slot = self.mp.rx_slot;
+                self.recovery.rtt.min = u64::MAX;
+            }
             self.recovery.rtt.update(
                 latest,
                 delay,
@@ -106,6 +113,11 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             self.recovery.pto_anchor = now;
         }
         Ok(())
+    }
+
+    /// Whether `p` was sent in packet space `sp` of the current path.
+    pub(super) fn is_ours(&self, p: &SentPacket, sp: PacketSpace) -> bool {
+        p.space == sp && p.path as usize == self.mp.cur()
     }
 
     pub(super) fn record_ack_time(&mut self, time: Instant) {
@@ -160,15 +172,18 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             self.handshake.done_frame = Pending::Acked;
         }
         if p.ctrl & ctrl::NEW_CID != 0 {
-            for c in self.path.local_ids.iter_mut().flatten() {
+            let ids = self.local_ids_mut(p.new_cid_slot as usize);
+            for c in ids.iter_mut().flatten() {
                 if c.seq == p.new_cid_seq {
                     c.pending = Pending::Acked;
                 }
             }
         }
         if p.ctrl & ctrl::RETIRE_CID != 0 {
-            self.peer_cids.retire_outstanding = self.peer_cids.retire_outstanding.saturating_sub(1);
+            let cids = self.peer_cids_mut(p.retire_slot as usize);
+            cids.retire_outstanding = cids.retire_outstanding.saturating_sub(1);
         }
+        self.settle_path_frames(&p, true);
         for si in 0..S {
             let s = &mut self.streams[si];
             if !s.active {
@@ -226,15 +241,17 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             self.stream_limits.update_pending[1] = true;
         }
         if p.ctrl & ctrl::NEW_CID != 0 {
-            for c in self.path.local_ids.iter_mut().flatten() {
+            let ids = self.local_ids_mut(p.new_cid_slot as usize);
+            for c in ids.iter_mut().flatten() {
                 if c.seq == p.new_cid_seq && c.pending == Pending::Sent {
                     c.pending = Pending::Pending;
                 }
             }
         }
         if p.ctrl & ctrl::RETIRE_CID != 0 {
-            self.requeue_retire(p.retire_seq);
+            self.with_slot(p.retire_slot as usize, |c| c.requeue_retire(p.retire_seq));
         }
+        self.settle_path_frames(p, false);
         for (si, s) in self.streams.iter_mut().enumerate() {
             let bit = 1u32 << si;
             if !s.active {
@@ -269,7 +286,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         let mut latest_lost: Option<Instant> = None;
         for i in 0..P {
             let p = &self.recovery.sent[i];
-            if !p.used || p.space != sp || p.pn > largest {
+            if !p.used || !self.is_ours(p, sp) || p.pn > largest {
                 continue;
             }
             if now.since(p.time) >= loss_delay || largest >= p.pn + recovery::PACKET_THRESHOLD {
@@ -315,8 +332,8 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
 
     /// Conservative bounded proof that every packet sent in `[first, last]`
     /// was lost: none was acknowledged (as far as the bounded history can
-    /// show) or is still outstanding, in any packet number space, and an RTT
-    /// sample existed before `first` was sent.
+    /// show) or is still outstanding, in any packet number space of the
+    /// current path, and an RTT sample existed before `first` was sent.
     fn lost_run_unbroken(&self, first: Instant, last: Instant) -> bool {
         self.recovery.rtt.has_sample
             && self
@@ -329,11 +346,9 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
                 .ack_history
                 .iter()
                 .any(|&t| t >= first && t <= last)
-            && !self
-                .recovery
-                .sent
-                .iter()
-                .any(|p| p.used && p.time >= first && p.time <= last)
+            && !self.recovery.sent.iter().any(|p| {
+                p.used && p.path as usize == self.mp.cur() && p.time >= first && p.time <= last
+            })
     }
 
     // --- streams (receive side) ---

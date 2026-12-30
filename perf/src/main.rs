@@ -23,7 +23,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use embedded_quic::{
     CloseReason, Config, CongestionControl, Connection, Error, Event, Identity,
-    Instant as QuicInstant, PeerAuth, Stats, StreamId,
+    Instant as QuicInstant, PathId, PeerAuth, Stats, StreamId,
 };
 use hex::FromHex;
 use rand::{TryRng, rngs::SysRng};
@@ -817,7 +817,7 @@ impl UdpIo<'_> {
             match self.socket.try_recv(&mut self.rx) {
                 Ok(len) => {
                     self.counts.bytes_received += len as u64;
-                    c.handle_datagram(quic_now(self.origin), &mut self.rx[..len]);
+                    c.handle_datagram(quic_now(self.origin), PathId::INITIAL, &mut self.rx[..len]);
                     progress = true;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -836,7 +836,7 @@ impl UdpIo<'_> {
             let Some(len) = self
                 .pending
                 .take()
-                .or_else(|| c.poll_transmit(quic_now(self.origin), &mut self.tx))
+                .or_else(|| Some(c.poll_transmit(quic_now(self.origin), &mut self.tx)?.1))
             else {
                 break;
             };

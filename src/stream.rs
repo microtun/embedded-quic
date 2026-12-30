@@ -300,7 +300,11 @@ impl<const N: usize, const R: usize> SendBuf<N, R> {
 pub struct RecvBuf<const N: usize, const R: usize = RANGES> {
     data: FixedArray<u8, N>,
     read: u64,
-    /// Received ranges, all at or above `read`.
+    /// End of the data received without a gap: `read..head` is readable.
+    /// Kept apart from `present`, so that the data a stalled reader waits for
+    /// can be stored however fragmented the rest is.
+    head: u64,
+    /// Ranges received out of order, all above `head`.
     present: RangeSet<R>,
     pub fin_size: Option<u64>,
     /// Highest offset received (for flow control accounting).
@@ -324,6 +328,7 @@ impl<const N: usize, const R: usize> RecvBuf<N, R> {
         Self {
             data: FixedArray::new(),
             read: 0,
+            head: 0,
             present: RangeSet::new(),
             fin_size: None,
             highest: 0,
@@ -341,6 +346,7 @@ impl<const N: usize, const R: usize> RecvBuf<N, R> {
     }
     pub fn reset(&mut self) {
         self.read = 0;
+        self.head = 0;
         self.present.clear();
         self.fin_size = None;
         self.highest = 0;
@@ -372,7 +378,13 @@ impl<const N: usize, const R: usize> RecvBuf<N, R> {
         let end = offset + src.len() as u64;
         let s = offset.max(self.read);
         if s < end {
-            if !self.present.insert(s, end) {
+            if s <= self.head {
+                self.head = self.head.max(end);
+                while let Some(r) = self.present.first().filter(|r| r.start <= self.head) {
+                    self.head = self.head.max(r.end);
+                    self.present.remove_below(self.head);
+                }
+            } else if !self.present.insert(s, end) {
                 return Err(RecvError::Fragmented);
             }
             ring_write::<N>(&mut self.data, s, &src[(s - offset) as usize..]);
@@ -386,10 +398,7 @@ impl<const N: usize, const R: usize> RecvBuf<N, R> {
 
     /// Contiguous bytes available to read.
     pub fn readable(&self) -> usize {
-        match self.present.first() {
-            Some(r) if r.start <= self.read => (r.end - self.read) as usize,
-            _ => 0,
-        }
+        (self.head - self.read) as usize
     }
 
     /// Read in-order data. Returns (bytes, fin_reached).
@@ -397,7 +406,6 @@ impl<const N: usize, const R: usize> RecvBuf<N, R> {
         let n = self.readable().min(out.len());
         ring_read::<N>(&self.data, self.read, &mut out[..n]);
         self.read += n as u64;
-        self.present.remove_below(self.read);
         (n, self.is_finished())
     }
 
@@ -413,6 +421,7 @@ impl<const N: usize, const R: usize> RecvBuf<N, R> {
         }
         let n = end - self.read;
         self.read = end;
+        self.head = end;
         self.present.clear();
         n
     }
@@ -512,6 +521,26 @@ impl<const N: usize, const R: usize> CryptoRecv<N, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_at_the_read_offset_is_always_accepted() {
+        let mut b = RecvBuf::<256, 2>::allocated();
+        b.insert(100, &[3; 10], false).unwrap();
+        b.insert(120, &[4; 10], false).unwrap();
+        let full = Err(RecvError::Fragmented);
+        assert_eq!(b.insert(50, &[2; 10], false), full);
+        // The gap before the first range is larger than what arrives, so
+        // this touches no stored range, but the reader is waiting for it.
+        b.insert(0, &[1; 50], false).unwrap();
+        assert_eq!(b.readable(), 50);
+        b.insert(50, &[2; 50], false).unwrap();
+        assert_eq!(b.readable(), 110);
+        b.insert(105, &[5; 20], true).unwrap_err(); // before stored data
+        b.insert(110, &[5; 10], false).unwrap();
+        let mut out = [0; 256];
+        assert_eq!(b.read(&mut out), (130, false));
+        assert_eq!((out[49], out[50], out[109], out[129]), (1, 2, 3, 4));
+    }
 
     struct X(u64);
     impl X {

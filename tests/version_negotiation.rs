@@ -168,18 +168,18 @@ fn compatible_switch_on_the_wire() {
         let mut buf = [0u8; 1500];
         let mut accepted = false;
         while !(client.is_handshake_confirmed() && server.is_handshake_confirmed()) {
-            while let Some(n) = client.poll_transmit(now, &mut buf) {
+            while let Some((_, n)) = client.poll_transmit(now, &mut buf) {
                 log.push((true, packets(&buf[..n])));
                 if accepted {
-                    server.handle_datagram(now, &mut buf[..n]);
+                    server.handle_datagram(now, PathId::INITIAL, &mut buf[..n]);
                 } else {
                     server.accept(s, now, &mut buf[..n], None, rng).unwrap();
                     accepted = true;
                 }
             }
-            while let Some(n) = server.poll_transmit(now, &mut buf) {
+            while let Some((_, n)) = server.poll_transmit(now, &mut buf) {
                 log.push((false, packets(&buf[..n])));
-                client.handle_datagram(now, &mut buf[..n]);
+                client.handle_datagram(now, PathId::INITIAL, &mut buf[..n]);
             }
             now = now.add_us(100);
             assert!(now < Instant::from_millis(1300), "handshake stalled");
@@ -240,15 +240,16 @@ fn acknowledgment_in_the_original_version_does_not_settle_it() {
     let (c, s) = configs(V1, PREFER_V2, PREFER_V2);
     let mut p = Pair::new(c, s);
     let mut buf = [0u8; 1500];
-    let n = p.client.poll_transmit(p.now, &mut buf).unwrap();
+    let (_, n) = p.client.poll_transmit(p.now, &mut buf).unwrap();
     p.server.accept(s, p.now, &mut buf[..n], None, rng).unwrap();
     p.accepted = true;
     if p.server.version() == V2 {
         return; // This build's ClientHello fits one datagram.
     }
-    let n = p.server.poll_transmit(p.now, &mut buf).unwrap();
+    let (_, n) = p.server.poll_transmit(p.now, &mut buf).unwrap();
     assert_eq!(packets(&buf[..n]), [Packet::Initial(V1)]);
-    p.client.handle_datagram(p.now, &mut buf[..n]);
+    p.client
+        .handle_datagram(p.now, PathId::INITIAL, &mut buf[..n]);
     assert_eq!(p.client.stats().packets_received, 1);
     p.run_until(2000, confirmed);
     assert_eq!(p.client.version(), V2);
@@ -269,10 +270,10 @@ fn compatible_switch_survives_reordering_and_duplication() {
     while !(client.is_handshake_confirmed() && server.is_handshake_confirmed()) {
         let mut buf = [0u8; 1500];
         let mut burst = vec![];
-        while let Some(n) = client.poll_transmit(now, &mut buf) {
+        while let Some((_, n)) = client.poll_transmit(now, &mut buf) {
             burst.push((true, buf[..n].to_vec()));
         }
-        while accepted && let Some(n) = server.poll_transmit(now, &mut buf) {
+        while accepted && let Some((_, n)) = server.poll_transmit(now, &mut buf) {
             burst.push((false, buf[..n].to_vec()));
         }
         history.extend(burst.iter().cloned());
@@ -280,9 +281,9 @@ fn compatible_switch_survives_reordering_and_duplication() {
         for (from_client, d) in history.iter().rev() {
             let mut d = d.clone();
             if !*from_client {
-                client.handle_datagram(now, &mut d);
+                client.handle_datagram(now, PathId::INITIAL, &mut d);
             } else if accepted {
-                server.handle_datagram(now, &mut d);
+                server.handle_datagram(now, PathId::INITIAL, &mut d);
             } else {
                 server.accept(s, now, &mut d, None, rng).unwrap();
                 accepted = true;
@@ -313,16 +314,18 @@ fn server_reads_original_version_initials_until_the_first_handshake_packet() {
     p.now = p.client.poll_timeout().unwrap();
     p.client.handle_timeout(p.now);
     let mut buf = [0u8; 1500];
-    let n = p.client.poll_transmit(p.now, &mut buf).unwrap();
+    let (_, n) = p.client.poll_transmit(p.now, &mut buf).unwrap();
     assert_eq!(packets(&buf[..n]), [Packet::Initial(V1)]);
     let probe = buf[..n].to_vec();
-    p.server.handle_datagram(p.now, &mut buf[..n]);
+    p.server
+        .handle_datagram(p.now, PathId::INITIAL, &mut buf[..n]);
     assert_eq!(p.server.stats().packets_received, received + 1);
     assert_eq!(p.server.stats().dropped.total(), 0);
 
     p.drop = Box::new(|_, _| false);
     p.run_until(5000, confirmed);
-    p.server.handle_datagram(p.now, &mut probe.clone());
+    p.server
+        .handle_datagram(p.now, PathId::INITIAL, &mut probe.clone());
     assert_eq!(p.server.stats().dropped.unsupported_packet, 1);
 }
 
@@ -347,9 +350,10 @@ fn crypto_in_the_original_version_settles_it() {
     let mut p = Pair::new(c, s);
     let mut buf = [0u8; 1500];
     let mut forged = vec![];
-    while let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
+    while let Some((_, n)) = p.client.poll_transmit(p.now, &mut buf) {
         if p.accepted {
-            p.server.handle_datagram(p.now, &mut buf[..n]);
+            p.server
+                .handle_datagram(p.now, PathId::INITIAL, &mut buf[..n]);
         } else {
             forged = forged_v2_initial(&buf[..n]);
             p.server.accept(s, p.now, &mut buf[..n], None, rng).unwrap();
@@ -357,10 +361,12 @@ fn crypto_in_the_original_version_settles_it() {
         }
         p.now = p.now.add_us(200_000); // past the client's pacing delay
     }
-    let n = p.server.poll_transmit(p.now, &mut buf).unwrap();
+    let (_, n) = p.server.poll_transmit(p.now, &mut buf).unwrap();
     assert_eq!(packets(&buf[..n])[0], Packet::Initial(V1));
-    p.client.handle_datagram(p.now, &mut buf[..n]);
-    p.client.handle_datagram(p.now, &mut forged);
+    p.client
+        .handle_datagram(p.now, PathId::INITIAL, &mut buf[..n]);
+    p.client
+        .handle_datagram(p.now, PathId::INITIAL, &mut forged);
     let dropped = p.client.stats().dropped;
     assert_eq!(dropped.unsupported_packet, 1);
     assert_eq!(dropped.decryption_failed, 0);
@@ -374,9 +380,10 @@ fn forged_packets_do_not_switch_the_client() {
     let (c, s) = configs(V1, PREFER_V2, V1_ONLY);
     let mut p = Pair::new(c, s);
     let mut buf = [0u8; 1500];
-    let n = p.client.poll_transmit(p.now, &mut buf).unwrap();
+    let (_, n) = p.client.poll_transmit(p.now, &mut buf).unwrap();
     let mut forged = forged_v2_initial(&buf[..n]);
-    p.client.handle_datagram(p.now, &mut forged);
+    p.client
+        .handle_datagram(p.now, PathId::INITIAL, &mut forged);
     assert_eq!(p.client.stats().dropped.decryption_failed, 1);
     assert_eq!(p.client.version(), V1);
     p.server.accept(s, p.now, &mut buf[..n], None, rng).unwrap();
@@ -391,7 +398,7 @@ fn server_refuses_unlisted_versions() {
     let (c, s) = configs(V2, V2_ONLY, V1_ONLY);
     let mut p = Pair::new(c, s);
     let mut buf = [0u8; 1500];
-    let n = p.client.poll_transmit(p.now, &mut buf).unwrap();
+    let (_, n) = p.client.poll_transmit(p.now, &mut buf).unwrap();
     assert_eq!(
         p.server.accept(s, p.now, &mut buf[..n], None, rng),
         Err(Error::InvalidState)
@@ -440,17 +447,19 @@ impl Net {
         let mut buf = [0u8; 1500];
         let mut reply = [0u8; 529];
         while !self.client.is_handshake_confirmed() && self.client.close_reason().is_none() {
-            while let Some(n) = self.client.poll_transmit(self.now, &mut buf) {
+            while let Some((_, n)) = self.client.poll_transmit(self.now, &mut buf) {
                 let d = &mut buf[..n];
                 if let Handled::Reply(n) =
                     self.server.handle_datagram(self.now, 1, d, &mut reply, rng)
                 {
                     self.refusals += 1;
-                    self.client.handle_datagram(self.now, &mut reply[..n]);
+                    self.client
+                        .handle_datagram(self.now, PathId::INITIAL, &mut reply[..n]);
                 }
             }
             while let Some((_, n)) = self.server.poll_transmit(self.now, &mut buf) {
-                self.client.handle_datagram(self.now, &mut buf[..n]);
+                self.client
+                    .handle_datagram(self.now, PathId::INITIAL, &mut buf[..n]);
             }
             self.now = self.now.add_us(1000);
             self.client.handle_timeout(self.now);
@@ -510,7 +519,7 @@ fn restarted_flight_is_fresh_and_keeps_the_deadline() {
     let mut client = Box::new(Conn::new());
     client.connect(c, start, rng).unwrap();
     let mut first = [0u8; 1500];
-    let n = client.poll_transmit(start, &mut first).unwrap();
+    let (_, n) = client.poll_transmit(start, &mut first).unwrap();
     let refusal = version_negotiation(&first[..n], &[1, 0x1a2a_3a4a]);
 
     // Lists our version, or answers someone else: ignored.
@@ -519,15 +528,15 @@ fn restarted_flight_is_fresh_and_keeps_the_deadline() {
         version_negotiation(&[0; 23], &[1]),
         version_negotiation(&first[..n], &[]),
     ] {
-        client.handle_datagram(start, &mut bad);
+        client.handle_datagram(start, PathId::INITIAL, &mut bad);
         assert_eq!(client.version(), V2);
     }
 
     let later = start.add_us(6_000_000);
-    client.handle_datagram(later, &mut refusal.clone());
+    client.handle_datagram(later, PathId::INITIAL, &mut refusal.clone());
     assert_eq!(client.version(), V1);
     let mut second = [0u8; 1500];
-    let n = client.poll_transmit(later, &mut second).unwrap();
+    let (_, n) = client.poll_transmit(later, &mut second).unwrap();
     assert_eq!(packets(&second[..n]), [Packet::Initial(V1)]);
     assert_ne!(first[6..14], second[6..14], "new original DCID");
     assert_ne!(first[15..23], second[15..23], "new source connection ID");
@@ -536,8 +545,8 @@ fn restarted_flight_is_fresh_and_keeps_the_deadline() {
     // second one matches the new flight.
     let ignored = client.stats().dropped.ignored;
     let mut again = version_negotiation(&second[..n], &[0x6b33_43cf]);
-    client.handle_datagram(later, &mut again);
-    client.handle_datagram(later, &mut refusal.clone());
+    client.handle_datagram(later, PathId::INITIAL, &mut again);
+    client.handle_datagram(later, PathId::INITIAL, &mut refusal.clone());
     assert_eq!(client.version(), V1);
     assert_eq!(client.stats().dropped.ignored, ignored + 2);
 
@@ -555,9 +564,10 @@ fn forged_version_negotiation_cannot_downgrade() {
     let (c, s) = configs(V2, PREFER_V2, PREFER_V1);
     let mut net = Net::new(c, s);
     let mut buf = [0u8; 1500];
-    let n = net.client.poll_transmit(net.now, &mut buf).unwrap();
+    let (_, n) = net.client.poll_transmit(net.now, &mut buf).unwrap();
     let mut forged = version_negotiation(&buf[..n], &[1]);
-    net.client.handle_datagram(net.now, &mut forged);
+    net.client
+        .handle_datagram(net.now, PathId::INITIAL, &mut forged);
     assert_eq!(net.client.version(), V1);
     net.run();
     assert!(!net.client.is_established());
@@ -566,7 +576,7 @@ fn forged_version_negotiation_cannot_downgrade() {
     };
     assert_eq!(e.code, VERSION_NEGOTIATION_ERROR);
     // The server learns why.
-    let n = net.client.poll_transmit(net.now, &mut buf).unwrap();
+    let (_, n) = net.client.poll_transmit(net.now, &mut buf).unwrap();
     let h = net.server.handles().next().unwrap();
     net.server
         .handle_datagram(net.now, 1, &mut buf[..n], &mut [0; 529], rng);
@@ -586,9 +596,10 @@ fn compatible_upgrade_undoes_a_forged_version_negotiation() {
     let (c, s) = configs(V2, PREFER_V2, PREFER_V2);
     let mut net = Net::new(c, s);
     let mut buf = [0u8; 1500];
-    let n = net.client.poll_transmit(net.now, &mut buf).unwrap();
+    let (_, n) = net.client.poll_transmit(net.now, &mut buf).unwrap();
     let mut forged = version_negotiation(&buf[..n], &[1]);
-    net.client.handle_datagram(net.now, &mut forged);
+    net.client
+        .handle_datagram(net.now, PathId::INITIAL, &mut forged);
     net.run();
     assert_eq!(net.client.close_reason(), None);
     assert_eq!(net.client.version(), V2);

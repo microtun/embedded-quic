@@ -8,7 +8,7 @@ use crate::connection::{Connection, Event, MIN_STATELESS_RESET_LEN};
 use crate::entropy::FillResult;
 use crate::packet::MIN_INITIAL_SIZE;
 use crate::transport_params::MAX_UDP_PAYLOAD_SIZE;
-use crate::types::{ConnectionId, Instant, LOCAL_CID_LEN, PathId};
+use crate::types::{ConnectionId, Instant, LOCAL_CID_LEN};
 use core::hash::Hash;
 use defmt_or_log::trace;
 
@@ -62,7 +62,8 @@ pub struct EndpointDrops {
     /// shorter than 8 bytes.
     pub unacceptable_initial: u64,
     /// A known connection ID from an address that the connection is not
-    /// using or validating (one new address is validated at a time). When
+    /// using or validating (one new address is validated at a time, plus two
+    /// for each additional multipath path). When
     /// the connection itself refused the new path, it also counts the
     /// datagram as [`DropReason::WrongPath`](crate::DropReason::WrongPath).
     pub wrong_address: u64,
@@ -201,7 +202,7 @@ impl RetryBudget {
 /// `poll_event`, [`handle_timeout`](Self::handle_timeout), or
 /// [`handle_datagram`](Self::handle_datagram) (when a slot is needed); after
 /// that its [`ConnHandle`] no longer resolves. The capacity parameters `S`,
-/// `B`, `P` and `D` must match the store and use the same units as
+/// `B`, `P`, `D` and `M` must match the store and use the same units as
 /// [`Connection`].
 pub struct Endpoint<
     'a,
@@ -211,6 +212,7 @@ pub struct Endpoint<
     const B: usize = 2048,
     const P: usize = 48,
     const D: usize = 0,
+    const M: usize = 0,
 > {
     cfg: &'a Config<'a>,
     store: St,
@@ -234,9 +236,10 @@ impl<
     const B: usize,
     const P: usize,
     const D: usize,
-> Endpoint<'a, A, St, S, B, P, D>
+    const M: usize,
+> Endpoint<'a, A, St, S, B, P, D, M>
 where
-    St: SlotStore<'a, A, S, B, P, D>,
+    St: SlotStore<'a, A, S, B, P, D, M>,
 {
     pub const fn new(cfg: &'a Config<'a>, store: St) -> Self {
         Self {
@@ -363,14 +366,8 @@ where
             let Some(slot) = self.store.get(i) else {
                 continue;
             };
-            Self::sync_path(slot);
-            let path = if slot.peer == Some(from) {
-                Some(slot.conn.active_path())
-            } else {
-                slot.candidate_peer
-                    .filter(|(_, a)| *a == from)
-                    .map(|(id, _)| id)
-            };
+            slot.sync_paths();
+            let path = slot.path_of(from);
             if path.is_some_and(|path| slot.conn.try_stateless_reset(now, path, datagram)) {
                 return Some(Handled::Delivered(ConnHandle(i, slot.generation)));
             }
@@ -378,7 +375,7 @@ where
         None
     }
 
-    pub fn connection(&mut self, h: ConnHandle) -> Option<&mut Connection<'a, S, B, P, D>> {
+    pub fn connection(&mut self, h: ConnHandle) -> Option<&mut Connection<'a, S, B, P, D, M>> {
         self.store
             .get(h.0)
             .filter(|s| s.generation == h.1)
@@ -448,7 +445,9 @@ where
                     if slot.peer != Some(from) {
                         return self.dropped(Dropped::WrongAddress);
                     }
-                    slot.conn.handle_datagram(now, datagram);
+                    // Not necessarily the initial path: the client may have
+                    // migrated since.
+                    slot.conn.handle_datagram(now, slot.peer_path(), datagram);
                     return Handled::Delivered(ConnHandle(i, slot.generation));
                 }
                 if !self.cfg.versions.contains(&version) {
@@ -503,10 +502,7 @@ where
                     return self.dropped(Dropped::AdmissionRefused);
                 };
                 let slot = self.store.get(i).unwrap();
-                slot.peer = Some(from);
-                slot.candidate_peer = None;
-                slot.next_path = 1;
-                slot.generation = generation;
+                slot.start(from, generation);
                 let r = slot.conn.accept(self.cfg, now, datagram, retried_from, rng);
                 if r.is_err() {
                     self.store.remove(i);
@@ -530,59 +526,38 @@ where
         }
     }
 
-    fn sync_path(slot: &mut Slot<'a, A, S, B, P, D>) {
-        if let Some((id, address)) = slot.candidate_peer {
-            if slot.conn.active_path() == id {
-                slot.peer = Some(address);
-                slot.candidate_peer = None;
-            } else if slot.conn.candidate_path() != Some(id) {
-                slot.candidate_peer = None;
-            }
-        }
-    }
-
+    /// Returns whether the datagram's source address is acceptable to the
+    /// connection, and whether the connection processed the datagram.
     fn deliver(
-        slot: &mut Slot<'a, A, S, B, P, D>,
+        slot: &mut Slot<'a, A, S, B, P, D, M>,
         now: Instant,
         from: A,
         datagram: &mut [u8],
     ) -> (bool, bool) {
-        Self::sync_path(slot);
-        if slot.peer == Some(from) {
-            let processed =
-                slot.conn
-                    .handle_datagram_on_path_checked(now, slot.conn.active_path(), datagram);
-            Self::sync_path(slot);
-            return (true, processed);
+        slot.sync_paths();
+        if let Some(path) = slot.path_of(from) {
+            let known = slot.peer == Some(from);
+            let processed = slot.conn.process_datagram(now, path, datagram);
+            let routed = known || slot.conn.uses_network_path(path);
+            slot.sync_paths();
+            return (routed || Self::was_reset(slot, processed), processed);
         }
-        let path = match slot.candidate_peer {
-            Some((id, address)) if address == from => id,
-            Some(_) => return (false, false), // one bounded candidate per connection
-            None if slot.next_path != u64::MAX => PathId(slot.next_path),
-            None => return (false, false),
+        let Some(path) = slot.new_path() else {
+            return (false, false); // no room for another address
         };
         // A routed CID is not proof of authenticity. Only keep the new address
         // if the connection actually accepted an authenticated packet on it.
-        let processed = slot
-            .conn
-            .handle_datagram_on_path_checked(now, path, datagram);
-        if slot.conn.candidate_path() == Some(path) || slot.conn.active_path() == path {
-            if slot.candidate_peer.is_none() {
-                let Some(next) = slot.next_path.checked_add(1) else {
-                    return (false, false);
-                };
-                slot.next_path = next;
-            }
-            slot.candidate_peer = Some((path, from));
-            Self::sync_path(slot);
-            (true, processed)
-        } else {
-            Self::sync_path(slot);
-            (
-                processed && slot.conn.close_reason() == Some(crate::CloseReason::StatelessReset),
-                processed,
-            )
+        let processed = slot.conn.process_datagram(now, path, datagram);
+        let routed = slot.conn.uses_network_path(path);
+        if routed {
+            slot.learn(path, from);
         }
+        slot.sync_paths();
+        (routed || Self::was_reset(slot, processed), processed)
+    }
+
+    fn was_reset(slot: &Slot<'a, A, S, B, P, D, M>, processed: bool) -> bool {
+        processed && slot.conn.close_reason() == Some(crate::CloseReason::StatelessReset)
     }
 
     /// Next datagram to send, with its destination.
@@ -591,20 +566,17 @@ where
         for k in 0..n {
             let i = (self.rr + k) % n;
             if let Some(slot) = self.store.get(i) {
-                let tx = slot.conn.poll_transmit_on_path(now, out);
-                Self::sync_path(slot);
-                if let Some((path, len)) = tx {
-                    let to = if path == slot.conn.active_path() {
-                        slot.peer
-                    } else {
-                        slot.candidate_peer
-                            .filter(|(id, _)| *id == path)
-                            .map(|(_, a)| a)
-                    };
+                if let Some((path, len)) = slot.conn.poll_transmit(now, out) {
+                    // Before forgetting addresses: this can be the last
+                    // datagram on its path.
+                    let to = slot.address_of(path);
+                    slot.sync_paths();
                     if let Some(peer) = to {
                         self.rr = (i + 1) % n.max(1);
                         return Some((peer, len));
                     }
+                } else {
+                    slot.sync_paths();
                 }
             }
         }
@@ -624,7 +596,7 @@ where
         for i in 0..self.store.len() {
             if let Some(s) = self.store.get(i) {
                 s.conn.handle_timeout(now);
-                Self::sync_path(s);
+                s.sync_paths();
             }
         }
         self.reclaim(None);

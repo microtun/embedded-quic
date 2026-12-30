@@ -34,8 +34,8 @@ impl CloseState {
     };
 }
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
-    Connection<'a, S, B, P, D>
+impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
+    Connection<'a, S, B, P, D, M>
 {
     pub(super) fn fail(&mut self, now: Instant, e: TransportError) {
         debug!(
@@ -69,7 +69,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         self.state = State::Closing;
         self.close.send_pending = true;
         // Keep closing/draining state for three PTOs (RFC 9000 §10.2).
-        self.close.deadline = now.add_us(self.pto_duration().saturating_mul(3));
+        self.close.deadline = now.add_us(self.max_pto_duration().saturating_mul(3));
         // Bound occupancy of unauthenticated handshake slots, even on TLS errors.
         if let Some(deadline) = self.handshake.deadline {
             self.close.deadline = self.close.deadline.min(deadline);
@@ -83,7 +83,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         }
         self.state = State::Draining;
         // Keep closing/draining state for three PTOs (RFC 9000 §10.2).
-        self.close.deadline = now.add_us(self.pto_duration().saturating_mul(3));
+        self.close.deadline = now.add_us(self.max_pto_duration().saturating_mul(3));
         if let Some(deadline) = self.handshake.deadline {
             self.close.deadline = self.close.deadline.min(deadline);
         }
@@ -145,6 +145,9 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         if self.take_datagram_event() {
             return Some(Event::DatagramReceived);
         }
+        if let Some(ev) = self.take_path_event() {
+            return Some(ev);
+        }
         if let Some(r) = self.pending_close_event() {
             self.close.reported = true;
             return Some(Event::Closed(r));
@@ -171,6 +174,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             || (self.handshake.confirmed_event && self.state != State::Handshake)
             || (0..S).any(|i| self.streams[i].active && self.streams[i].has_pending_events())
             || self.has_datagram_event()
+            || self.has_path_event()
             || self.pending_close_event().is_some()
     }
 }

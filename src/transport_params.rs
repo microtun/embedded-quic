@@ -38,6 +38,7 @@ mod id {
     pub const RETRY_SCID: u64 = 0x10;
     pub const VERSION_INFORMATION: u64 = 0x11; // RFC 9368 §10.1
     pub const MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20; // RFC 9221 §3
+    pub const INITIAL_MAX_PATH_ID: u64 = 0x3e; // RFC 10069 §2.1
 }
 
 /// RFC 9368 §3 Version Information. Only the available versions we support are
@@ -86,6 +87,9 @@ pub struct TransportParams {
     /// Largest DATAGRAM frame accepted, in bytes (RFC 9221 §3); 0 means
     /// DATAGRAM frames are not supported.
     pub max_datagram_frame_size: u64,
+    /// Highest path ID the sender accepts at first (RFC 10069 §2.1); `None`
+    /// means it does not support multipath.
+    pub initial_max_path_id: Option<u32>,
 }
 
 impl TransportParams {
@@ -109,6 +113,7 @@ impl TransportParams {
         retry_scid: None,
         version_information: None,
         max_datagram_frame_size: 0,
+        initial_max_path_id: None,
     };
 
     pub fn encode(&self, w: &mut Writer) -> Result<(), BufferFull> {
@@ -191,6 +196,9 @@ impl TransportParams {
         }
         if self.max_datagram_frame_size != 0 {
             int(w, id::MAX_DATAGRAM_FRAME_SIZE, self.max_datagram_frame_size)?;
+        }
+        if let Some(max) = self.initial_max_path_id {
+            int(w, id::INITIAL_MAX_PATH_ID, max.into())?;
         }
         Ok(())
     }
@@ -348,6 +356,11 @@ impl TransportParams {
                     p.version_information = Some(info);
                 }
                 id::MAX_DATAGRAM_FRAME_SIZE => p.max_datagram_frame_size = int()?,
+                id::INITIAL_MAX_PATH_ID => {
+                    let max = u32::try_from(int()?)
+                        .map_err(|_| err("initial_max_path_id above 2^32-1"))?;
+                    p.initial_max_path_id = Some(max);
+                }
                 _ => {} // unknown / GREASE: ignore
             }
         }
@@ -389,6 +402,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn initial_max_path_id_bounds() {
+        let decode = |v: u64| {
+            let mut buf = [0; 32];
+            let mut w = Writer::new(&mut buf);
+            w.varint(id::INITIAL_SCID).unwrap();
+            w.varint(0).unwrap();
+            w.varint(id::INITIAL_MAX_PATH_ID).unwrap();
+            w.varint(varint_len(v) as u64).unwrap();
+            w.varint(v).unwrap();
+            TransportParams::decode(w.written(), false)
+        };
+        assert_eq!(decode(0).unwrap().initial_max_path_id, Some(0));
+        assert_eq!(
+            decode(u32::MAX as u64).unwrap().initial_max_path_id,
+            Some(u32::MAX)
+        );
+        assert_eq!(
+            decode(1 << 32).unwrap_err().code,
+            code::TRANSPORT_PARAMETER_ERROR
+        );
+        let mut p = TransportParams::DEFAULT;
+        p.initial_scid = Some(ConnectionId::EMPTY);
+        p.initial_max_path_id = Some(3);
+        let mut buf = [0; 64];
+        let mut w = Writer::new(&mut buf);
+        p.encode(&mut w).unwrap();
+        assert_eq!(TransportParams::decode(w.written(), false).unwrap(), p);
+    }
+
     /// `initial_scid` followed by `count` empty parameters with distinct
     /// two-byte identifiers starting at `first`.
     fn wide_params(buf: &mut [u8], first: u64, count: u64) -> usize {
@@ -428,12 +471,15 @@ mod tests {
     #[test]
     fn one_byte_identifiers_do_not_count_toward_wide_limit() {
         // Every unknown one-byte identifier (0x12..=0x3f, except the known
-        // max_datagram_frame_size) plus a full set of wide identifiers.
+        // max_datagram_frame_size and initial_max_path_id) plus a full set of
+        // wide identifiers.
         let mut buf = [0; 512];
         let mut w = Writer::new(&mut buf);
         w.varint(id::INITIAL_SCID).unwrap();
         w.varint(0).unwrap();
-        for pid in (0x12..0x40).filter(|&p| p != id::MAX_DATAGRAM_FRAME_SIZE) {
+        for pid in (0x12..0x40)
+            .filter(|&p| p != id::MAX_DATAGRAM_FRAME_SIZE && p != id::INITIAL_MAX_PATH_ID)
+        {
             w.varint(pid).unwrap();
             w.varint(0).unwrap();
         }

@@ -50,7 +50,7 @@ impl Network {
         let mut reply = [0; 1500];
         for _ in 0..100 {
             let mut moved = false;
-            while let Some((path, n)) = self.client.poll_transmit_on_path(self.now, &mut buf) {
+            while let Some((path, n)) = self.client.poll_transmit(self.now, &mut buf) {
                 assert_eq!(path, self.client.active_path());
                 let result = self.server.handle_datagram(
                     self.now,
@@ -66,8 +66,7 @@ impl Network {
                     }
                     Handled::Delivered(h) => assert_eq!(Some(h), self.handle),
                     Handled::Reply(n) => {
-                        self.client
-                            .handle_datagram_on_path(self.now, path, &mut reply[..n])
+                        self.client.handle_datagram(self.now, path, &mut reply[..n])
                     }
                     Handled::Dropped => {}
                 }
@@ -76,8 +75,7 @@ impl Network {
             while let Some((to, n)) = self.server.poll_transmit(self.now, &mut buf) {
                 if to == self.addr {
                     let path = self.client.active_path();
-                    self.client
-                        .handle_datagram_on_path(self.now, path, &mut buf[..n]);
+                    self.client.handle_datagram(self.now, path, &mut buf[..n]);
                 }
                 moved = true;
             }
@@ -127,7 +125,7 @@ fn nat_rebinding_validates_and_preserves_live_stream_even_when_active_migration_
     net.client.stream_write(stream, b"after", true).unwrap();
     let mut buf = [0; 1500];
     let mut reply = [0; 1500];
-    let (_, n) = net.client.poll_transmit_on_path(net.now, &mut buf).unwrap();
+    let (_, n) = net.client.poll_transmit(net.now, &mut buf).unwrap();
     let mut forged = buf;
     forged[n - 1] ^= 1;
     assert_eq!(
@@ -232,7 +230,7 @@ fn failed_candidate_keeps_original_address_and_connection() {
     net.client.stream_write(stream, b"data", false).unwrap();
     let mut buf = [0; 1500];
     let mut reply = [0; 1500];
-    let (_, n) = net.client.poll_transmit_on_path(net.now, &mut buf).unwrap();
+    let (_, n) = net.client.poll_transmit(net.now, &mut buf).unwrap();
     let _ = net
         .server
         .handle_datagram(net.now, 2, &mut buf[..n], &mut reply, rng);
@@ -259,4 +257,34 @@ fn failed_candidate_keeps_original_address_and_connection() {
         .unwrap();
     assert_eq!(&read[..n], b"datastill alive");
     assert!(fin);
+}
+
+#[test]
+fn late_initial_after_migration_is_not_on_the_wrong_path() {
+    let mut net = Network::new(true);
+    let h = net.handle.unwrap();
+    net.client.migrate(net.now, PathId(1)).unwrap();
+    net.addr = 2;
+    net.until_peer(2);
+
+    // An Initial to the original connection ID still routes to the connection.
+    let conn = net.server.connection(h).unwrap();
+    let odcid = conn.local_cids()[2];
+    let before = conn.stats().dropped;
+    let mut initial = [0; 1200];
+    initial[..5].copy_from_slice(&[0xc0, 0, 0, 0, 1]);
+    initial[5] = odcid.len() as u8;
+    let end = 6 + odcid.len();
+    initial[6..end].copy_from_slice(odcid.as_slice());
+    // Empty source connection ID and token, then a two-byte length.
+    let rest = (initial.len() - end - 4) as u16;
+    initial[end + 2..end + 4].copy_from_slice(&(0x4000 | rest).to_be_bytes());
+    assert_eq!(
+        net.server
+            .handle_datagram(net.now, 2, &mut initial, &mut [0; 1500], rng),
+        Handled::Delivered(h)
+    );
+    let after = net.server.connection(h).unwrap().stats().dropped;
+    assert_eq!(after.total(), before.total() + 1);
+    assert_eq!(after.wrong_path, before.wrong_path);
 }

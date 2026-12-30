@@ -12,13 +12,13 @@ No heap, no `unsafe`, no I/O.
 
 ```toml
 [dependencies]
-embedded-quic = "0.4"
+embedded-quic = "0.6"
 ```
 
 A client is one loop. Feed it datagrams, fire its timer, handle events, and send what it produces:
 
 ```rust,no_run
-use embedded_quic::{Config, Connection, Error, Event, Instant, PeerAuth};
+use embedded_quic::{Config, Connection, Error, Event, Instant, PathId, PeerAuth};
 
 static ALPN: [&[u8]; 1] = [b"my-proto"];
 // SHA-256 of the server's public key, from `Identity::spki_sha256`.
@@ -41,7 +41,7 @@ fn run(
 
     while !conn.is_closed() {
         while let Some(n) = recv(&mut buf) {
-            conn.handle_datagram(now(), &mut buf[..n]);
+            conn.handle_datagram(now(), PathId::INITIAL, &mut buf[..n]);
         }
         if conn.poll_timeout().is_some_and(|deadline| deadline <= now()) {
             conn.handle_timeout(now());
@@ -64,7 +64,7 @@ fn run(
                 _ => {}
             }
         }
-        while let Some(n) = conn.poll_transmit(now(), &mut buf) {
+        while let Some((_, n)) = conn.poll_transmit(now(), &mut buf) {
             send(&buf[..n]);
         }
         // Sleep until a datagram arrives or `conn.poll_timeout()` passes.
@@ -83,7 +83,7 @@ To see both sides working over real UDP, run `cargo run --example echo`.
 
 ## Sizing
 
-All memory is set by the const generics on `Connection<'a, S, B, P, D>`:
+All memory is set by the const generics on `Connection<'a, S, B, P, D, M>`:
 
 | | Meaning | Default |
 |-----|---------------------------------------------------|------|
@@ -91,10 +91,38 @@ All memory is set by the const generics on `Connection<'a, S, B, P, D>`:
 | `B` | Per-stream send buffer and receive window, in bytes | 2048 |
 | `P` | Sent-packet slots, 16 of them reserved for probes | 48 |
 | `D` | Datagram queue each way, in bytes (0 disables datagrams) | 0 |
+| `M` | Paths besides the initial one (0–7; 0 disables [multipath](#multiple-paths)) | 0 |
 
 Without `alloc`, all of this memory is inline in the `Connection` value. With `alloc`, the buffers sized by `B`, `P` and `D` are allocated on the heap when `connect` or `accept` first starts the connection, and reused if it starts again; if that allocation fails, they return `Error::WouldBlock`. The handshake's CRYPTO buffers (about 11 KB with the default algorithms) are allocated the same way and freed once the handshake is confirmed. The `Connection` value is then a few kilobytes plus about 320 bytes per stream slot, whatever `B`, `P` and `D` are, so `new_boxed` never builds a large value on the stack.
 
 Choose them from your bandwidth-delay product. Each stream moves at most `B` bytes per round trip, the connection at most `S × B`, and no more than `P − 16` packets are in flight at once. With the defaults, one stream carries about 20 KB/s over a 100 ms link. The default `P` alone caps the flight at 32 × 1200 bytes, about 3 Mbit/s at 100 ms, whatever the congestion window; to let a larger window carry traffic, raise `S × B` and `P − 16` to cover your bandwidth-delay product.
+
+## Multiple paths
+
+With `M` above 0 on both sides, a client can use several network paths at once ([RFC 10069]), say Wi-Fi and cellular, for failover or for their combined capacity:
+
+```rust,no_run
+# use embedded_quic::*;
+# fn f(conn: &mut Connection<'static, 4, 2048, 48, 0, 1>, now: Instant) -> Result<(), Error> {
+// Your own name for the second pair of addresses. The first is `PathId::INITIAL`.
+const CELLULAR: PathId = PathId(1);
+
+if conn.can_open_path() {
+    let id = conn.open_path(now, CELLULAR)?;
+    // Optional: use it only while Wi-Fi does not respond.
+    conn.set_path_status(id, PathStatus::Backup)?;
+}
+# Ok(())
+# }
+```
+
+- The same two calls carry every path. Send each datagram from the interface that belongs to the `PathId` that `poll_transmit` returns, and pass what arrives to `handle_datagram` with the `PathId` of its interface.
+- `Event::PathOpened` and `Event::PathClosed` report on paths, and `path_stats` gives each one's RTT, window and whether it responds. `abandon_path` closes one; its slot is free for a new path a few round trips later.
+- A server needs nothing but `M`: an `Endpoint` learns the additional client addresses by itself. `Config::allow_active_migration` must stay on.
+
+Every path has its own congestion window and packet numbers. Data goes to the available path with the lowest RTT that has room in its window, and spills over to the next. After two probe timeouts in a row, a path's data moves to the others until it responds again. The windows are not coupled, so two paths through one bottleneck take two flows' share of it.
+
+An additional path costs about 1.8 KB with the default `P`, plus 8 bytes for each further `P`. The `P` slots are shared by all paths. A stream reassembles at most 8 gaps, and drops packets that would add another. If the paths' delays differ a lot, a second path may therefore add little throughput; marking it `Backup` avoids that.
 
 ## Performance
 
@@ -174,6 +202,7 @@ Enable any combination, as long as there is at least one key exchange, one signa
 - NewReno congestion control with pacing ([RFC 9002 §7]), or CUBIC ([RFC 9438])
 - Key updates ([RFC 9001 §6])
 - Connection migration and NAT rebinding, with path validation ([RFC 9000 §9])
+- Multiple simultaneous paths ([RFC 10069])
 - Server address validation with Retry tokens, plus per-address admission limits ([RFC 9000 §8.1])
 - Detection of incoming stateless resets ([RFC 9000 §10.3])
 
@@ -185,10 +214,12 @@ Enable any combination, as long as there is at least one key exchange, one signa
 - Server preferred address ([RFC 9000 §9.6]): the parameter is validated, then ignored
 - Staged version rollout across a server fleet ([RFC 9368 §5])
 - ECN
+- Coupled congestion control across paths ([RFC 6356])
 - Congestion controllers other than NewReno and CUBIC, and HyStart++
 - HTTP/3 or any other application protocol: this crate is the transport only
 
 [RFC 6066]: https://www.rfc-editor.org/rfc/rfc6066
+[RFC 6356]: https://www.rfc-editor.org/rfc/rfc6356
 [RFC 7250]: https://www.rfc-editor.org/rfc/rfc7250
 [RFC 7301]: https://www.rfc-editor.org/rfc/rfc7301
 [RFC 8446]: https://www.rfc-editor.org/rfc/rfc8446
@@ -207,6 +238,7 @@ Enable any combination, as long as there is at least one key exchange, one signa
 [RFC 9369]: https://www.rfc-editor.org/rfc/rfc9369
 [RFC 9438]: https://www.rfc-editor.org/rfc/rfc9438
 [RFC 10024]: https://www.rfc-editor.org/rfc/rfc10024
+[RFC 10069]: https://www.rfc-editor.org/rfc/rfc10069
 [draft-ietf-tls-mlkem]: https://datatracker.ietf.org/doc/draft-ietf-tls-mlkem/
 
 ## License

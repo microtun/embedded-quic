@@ -462,6 +462,7 @@ pub mod ctrl {
     pub const MAX_STREAMS_UNI: u16 = 1 << 3;
     pub const RETIRE_CID: u16 = 1 << 4;
     pub const NEW_CID: u16 = 1 << 5;
+    pub const MAX_PATH_ID: u16 = 1 << 6;
 }
 
 /// Local tracking capacity: retransmittable byte ranges recorded per packet.
@@ -489,11 +490,19 @@ impl PacketSpace {
 pub(crate) struct SentPacket {
     pub used: bool,
     pub space: PacketSpace,
+    /// Path slot the packet was sent on; 0 unless multipath is in use.
+    pub path: u8,
     pub ack_eliciting: bool,
     pub size: u16,
     pub pn: u64,
     pub time: Instant,
     pub ctrl: u16,
+    /// Path slots whose PATH_ABANDON or path status the packet carries.
+    pub abandon: u8,
+    pub status: u8,
+    /// Path slots that `retire_seq` and `new_cid_seq` belong to.
+    pub retire_slot: u8,
+    pub new_cid_slot: u8,
     pub retire_seq: u64,
     pub new_cid_seq: u64,
     /// Bitmasks over stream slots.
@@ -509,11 +518,16 @@ impl SentPacket {
     pub const EMPTY: Self = Self {
         used: false,
         space: PacketSpace::Initial,
+        path: 0,
         ack_eliciting: false,
         size: 0,
         pn: 0,
         time: Instant(0),
         ctrl: 0,
+        abandon: 0,
+        status: 0,
+        retire_slot: 0,
+        new_cid_slot: 0,
         retire_seq: 0,
         new_cid_seq: 0,
         max_stream_data: 0,
@@ -521,6 +535,21 @@ impl SentPacket {
         stop: 0,
         ranges: InlineVec::new(),
     };
+
+    /// The same packet for loss recovery and congestion control, but with
+    /// nothing left to retransmit.
+    pub fn without_payload(&self) -> Self {
+        Self {
+            used: self.used,
+            space: self.space,
+            path: self.path,
+            ack_eliciting: self.ack_eliciting,
+            size: self.size,
+            pn: self.pn,
+            time: self.time,
+            ..Self::EMPTY
+        }
+    }
 }
 
 impl ConstDefault for SentPacket {
@@ -538,6 +567,8 @@ pub(crate) type AckScratch<const P: usize> = FixedArray<u32, P>;
 /// Per-connection recovery state. Reset in place to avoid copying packet storage.
 pub(crate) struct RecoveryState<const P: usize> {
     pub(crate) rtt: Rtt,
+    /// Path slot that the ACK behind `rtt.min` arrived on.
+    pub(crate) min_rtt_slot: u8,
     pub(crate) cc: Congestion,
     pub(crate) pto_count: u32,
     pub(crate) pacing_at: Option<Instant>,
@@ -563,6 +594,7 @@ impl<const P: usize> RecoveryState<P> {
     pub(crate) const fn new(pacing_credit: u8) -> Self {
         Self {
             rtt: Rtt::new(0),
+            min_rtt_slot: 0,
             cc: Congestion::IDLE,
             pto_count: 0,
             pacing_at: None,
@@ -616,6 +648,7 @@ impl<const P: usize> RecoveryState<P> {
         congestion_control: CongestionControl,
     ) {
         self.rtt = Rtt::new(initial_rtt_us);
+        self.min_rtt_slot = 0;
         self.cc = Congestion::new(congestion_control);
         self.pto_count = 0;
         self.pacing_at = None;

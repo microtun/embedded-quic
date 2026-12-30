@@ -18,6 +18,12 @@ pub(crate) const MAX_CLOSE_REASON_LEN: usize = 64;
 pub(crate) const ONE_VARINT_FRAME_LEN: usize = 1 + crate::codec::MAX_VARINT_LEN;
 pub(crate) const TWO_VARINT_FRAME_LEN: usize = 1 + 2 * crate::codec::MAX_VARINT_LEN;
 pub(crate) const THREE_VARINT_FRAME_LEN: usize = 1 + 3 * crate::codec::MAX_VARINT_LEN;
+/// Encoded size of the multipath frame types 0x3e75..=0x3e7c.
+const MP_TYPE_LEN: usize = 2;
+/// Upper bound for a multipath frame with one path ID (at most 2^32-1).
+pub(crate) const MP_PATH_FRAME_LEN: usize = MP_TYPE_LEN + 8;
+/// Upper bound for a multipath frame with a path ID and one other varint.
+pub(crate) const MP_PATH_VARINT_FRAME_LEN: usize = MP_PATH_FRAME_LEN + crate::codec::MAX_VARINT_LEN;
 
 /// Frame type registry (RFC 9000 §19).
 pub mod ty {
@@ -50,6 +56,17 @@ pub mod ty {
     pub const DATAGRAM: u64 = 0x30;
     /// DATAGRAM with a Length field (RFC 9221 §4).
     pub const DATAGRAM_LEN: u64 = 0x31;
+    // Multipath frames (RFC 10069 §4).
+    pub const PATH_ACK: u64 = 0x3e;
+    pub const PATH_ACK_ECN: u64 = 0x3f;
+    pub const PATH_ABANDON: u64 = 0x3e75;
+    pub const PATH_STATUS_BACKUP: u64 = 0x3e76;
+    pub const PATH_STATUS_AVAILABLE: u64 = 0x3e77;
+    pub const PATH_NEW_CONNECTION_ID: u64 = 0x3e78;
+    pub const PATH_RETIRE_CONNECTION_ID: u64 = 0x3e79;
+    pub const MAX_PATH_ID: u64 = 0x3e7a;
+    pub const PATHS_BLOCKED: u64 = 0x3e7b;
+    pub const PATH_CIDS_BLOCKED: u64 = 0x3e7c;
 }
 
 /// Raw ACK range data; iterate with [`AckFrame::ranges`].
@@ -158,6 +175,39 @@ pub enum Frame<'a> {
         data: &'a [u8],
         frame_len: usize,
     },
+    // RFC 10069. Path IDs are as received: the connection checks them
+    // against the limit it announced.
+    PathAck {
+        path: u64,
+        ack: AckFrame<'a>,
+    },
+    PathAbandon {
+        path: u64,
+        code: u64,
+    },
+    /// PATH_STATUS_BACKUP or PATH_STATUS_AVAILABLE.
+    PathStatus {
+        path: u64,
+        seq: u64,
+        backup: bool,
+    },
+    PathNewConnectionId {
+        path: u64,
+        seq: u64,
+        retire_prior_to: u64,
+        cid: &'a [u8],
+        reset_token: [u8; RESET_TOKEN_LEN],
+    },
+    PathRetireConnectionId {
+        path: u64,
+        seq: u64,
+    },
+    MaxPathId(u64),
+    PathsBlocked(u64),
+    PathCidsBlocked {
+        path: u64,
+        next_seq: u64,
+    },
 }
 
 impl Frame<'_> {
@@ -176,7 +226,7 @@ impl Frame<'_> {
     pub fn ack_eliciting(&self) -> bool {
         !matches!(
             self,
-            Frame::Padding | Frame::Ack(_) | Frame::ConnectionClose { .. }
+            Frame::Padding | Frame::Ack(_) | Frame::PathAck { .. } | Frame::ConnectionClose { .. }
         )
     }
 }
@@ -199,6 +249,61 @@ pub fn parse<'a>(r: &mut Reader<'a>) -> Result<(Frame<'a>, u64), TransportError>
     Ok((f, t))
 }
 
+/// The fields that ACK and PATH_ACK share, after the type and path ID.
+fn parse_ack<'a>(r: &mut Reader<'a>, ecn: bool) -> Result<AckFrame<'a>, TransportError> {
+    let largest = r.varint().map_err(trunc)?;
+    let delay = r.varint().map_err(trunc)?;
+    let range_count = r.varint().map_err(trunc)?;
+    let first_range = r.varint().map_err(trunc)?;
+    if first_range > largest {
+        return Err(TransportError::frame("ack range underflow"));
+    }
+    let start = r.position();
+    let raw = r.clone().rest();
+    let mut lo = largest - first_range;
+    for _ in 0..range_count {
+        let gap = r.varint().map_err(trunc)?;
+        let len = r.varint().map_err(trunc)?;
+        let hi = lo
+            .checked_sub(gap + 2)
+            .ok_or(TransportError::frame("ack gap underflow"))?;
+        lo = hi
+            .checked_sub(len)
+            .ok_or(TransportError::frame("ack len underflow"))?;
+    }
+    let used = r.position() - start;
+    if ecn {
+        // Three ECN counters: ECT(0), ECT(1), CE (RFC 9000 §19.3.2).
+        for _ in 0..3 {
+            r.varint().map_err(trunc)?;
+        }
+    }
+    Ok(AckFrame {
+        largest,
+        delay,
+        first_range,
+        range_count,
+        raw_ranges: &raw[..used],
+    })
+}
+
+/// Sequence number, Retire Prior To, connection ID and reset token, as in
+/// NEW_CONNECTION_ID and PATH_NEW_CONNECTION_ID.
+#[allow(clippy::type_complexity)]
+fn parse_new_cid<'a>(
+    r: &mut Reader<'a>,
+) -> Result<(u64, u64, &'a [u8], [u8; RESET_TOKEN_LEN]), TransportError> {
+    let seq = r.varint().map_err(trunc)?;
+    let retire_prior_to = r.varint().map_err(trunc)?;
+    let cid = r.vec8().map_err(trunc)?;
+    if cid.is_empty() || cid.len() > MAX_CID_LEN || retire_prior_to > seq {
+        return Err(TransportError::frame("bad NEW_CONNECTION_ID"));
+    }
+    let mut reset_token = [0; RESET_TOKEN_LEN];
+    reset_token.copy_from_slice(r.bytes(RESET_TOKEN_LEN).map_err(trunc)?);
+    Ok((seq, retire_prior_to, cid, reset_token))
+}
+
 fn parse_body<'a>(t: u64, r: &mut Reader<'a>) -> Result<Frame<'a>, TransportError> {
     use ty::*;
     let f = match t {
@@ -210,42 +315,11 @@ fn parse_body<'a>(t: u64, r: &mut Reader<'a>) -> Result<Frame<'a>, TransportErro
             Frame::Padding
         }
         PING => Frame::Ping,
-        ACK | ACK_ECN => {
-            let largest = r.varint().map_err(trunc)?;
-            let delay = r.varint().map_err(trunc)?;
-            let range_count = r.varint().map_err(trunc)?;
-            let first_range = r.varint().map_err(trunc)?;
-            if first_range > largest {
-                return Err(TransportError::frame("ack range underflow"));
-            }
-            let start = r.position();
-            let raw = r.clone().rest();
-            let mut lo = largest - first_range;
-            for _ in 0..range_count {
-                let gap = r.varint().map_err(trunc)?;
-                let len = r.varint().map_err(trunc)?;
-                let hi = lo
-                    .checked_sub(gap + 2)
-                    .ok_or(TransportError::frame("ack gap underflow"))?;
-                lo = hi
-                    .checked_sub(len)
-                    .ok_or(TransportError::frame("ack len underflow"))?;
-            }
-            let used = r.position() - start;
-            if t == ACK_ECN {
-                // Three ECN counters: ECT(0), ECT(1), CE (RFC 9000 §19.3.2).
-                for _ in 0..3 {
-                    r.varint().map_err(trunc)?;
-                }
-            }
-            Frame::Ack(AckFrame {
-                largest,
-                delay,
-                first_range,
-                range_count,
-                raw_ranges: &raw[..used],
-            })
-        }
+        ACK | ACK_ECN => Frame::Ack(parse_ack(r, t == ACK_ECN)?),
+        PATH_ACK | PATH_ACK_ECN => Frame::PathAck {
+            path: r.varint().map_err(trunc)?,
+            ack: parse_ack(r, t == PATH_ACK_ECN)?,
+        },
         RESET_STREAM => Frame::ResetStream {
             id: r.varint().map_err(trunc)?,
             code: r.varint().map_err(trunc)?,
@@ -339,14 +413,7 @@ fn parse_body<'a>(t: u64, r: &mut Reader<'a>) -> Result<Frame<'a>, TransportErro
             Frame::StreamsBlocked
         }
         NEW_CONNECTION_ID => {
-            let seq = r.varint().map_err(trunc)?;
-            let retire_prior_to = r.varint().map_err(trunc)?;
-            let cid = r.vec8().map_err(trunc)?;
-            if cid.is_empty() || cid.len() > MAX_CID_LEN || retire_prior_to > seq {
-                return Err(TransportError::frame("bad NEW_CONNECTION_ID"));
-            }
-            let mut reset_token = [0; RESET_TOKEN_LEN];
-            reset_token.copy_from_slice(r.bytes(RESET_TOKEN_LEN).map_err(trunc)?);
+            let (seq, retire_prior_to, cid, reset_token) = parse_new_cid(r)?;
             Frame::NewConnectionId {
                 seq,
                 retire_prior_to,
@@ -354,6 +421,36 @@ fn parse_body<'a>(t: u64, r: &mut Reader<'a>) -> Result<Frame<'a>, TransportErro
                 reset_token,
             }
         }
+        PATH_NEW_CONNECTION_ID => {
+            let path = r.varint().map_err(trunc)?;
+            let (seq, retire_prior_to, cid, reset_token) = parse_new_cid(r)?;
+            Frame::PathNewConnectionId {
+                path,
+                seq,
+                retire_prior_to,
+                cid,
+                reset_token,
+            }
+        }
+        PATH_RETIRE_CONNECTION_ID => Frame::PathRetireConnectionId {
+            path: r.varint().map_err(trunc)?,
+            seq: r.varint().map_err(trunc)?,
+        },
+        PATH_ABANDON => Frame::PathAbandon {
+            path: r.varint().map_err(trunc)?,
+            code: r.varint().map_err(trunc)?,
+        },
+        PATH_STATUS_BACKUP | PATH_STATUS_AVAILABLE => Frame::PathStatus {
+            path: r.varint().map_err(trunc)?,
+            seq: r.varint().map_err(trunc)?,
+            backup: t == PATH_STATUS_BACKUP,
+        },
+        MAX_PATH_ID => Frame::MaxPathId(r.varint().map_err(trunc)?),
+        PATHS_BLOCKED => Frame::PathsBlocked(r.varint().map_err(trunc)?),
+        PATH_CIDS_BLOCKED => Frame::PathCidsBlocked {
+            path: r.varint().map_err(trunc)?,
+            next_seq: r.varint().map_err(trunc)?,
+        },
         RETIRE_CONNECTION_ID => Frame::RetireConnectionId {
             seq: r.varint().map_err(trunc)?,
         },
@@ -409,12 +506,44 @@ pub fn write_ack<I>(
 where
     I: DoubleEndedIterator<Item = core::ops::Range<u64>> + Clone,
 {
+    write_ack_for(w, None, ranges, delay, max_len)
+}
+
+/// [`write_ack`], as a PATH_ACK for the packet number space of path `path`.
+pub fn write_path_ack<I>(
+    w: &mut Writer,
+    path: u32,
+    ranges: I,
+    delay: u64,
+    max_len: usize,
+) -> Result<u64, BufferFull>
+where
+    I: DoubleEndedIterator<Item = core::ops::Range<u64>> + Clone,
+{
+    write_ack_for(w, Some(path), ranges, delay, max_len)
+}
+
+fn write_ack_for<I>(
+    w: &mut Writer,
+    path: Option<u32>,
+    ranges: I,
+    delay: u64,
+    max_len: usize,
+) -> Result<u64, BufferFull>
+where
+    I: DoubleEndedIterator<Item = core::ops::Range<u64>> + Clone,
+{
     let mut it = ranges.clone().rev();
     let first = it.next().ok_or(BufferFull)?;
     let largest = first.end - 1;
     let first_range = first.end - 1 - first.start;
     // count how many extra ranges fit
-    let mut size = 1 + varint_len(largest) + varint_len(delay) + varint_len(first_range) + 1;
+    let mut size = 1
+        + path.map_or(0, |p| varint_len(p.into()))
+        + varint_len(largest)
+        + varint_len(delay)
+        + varint_len(first_range)
+        + 1;
     if size > max_len {
         return Err(BufferFull);
     }
@@ -431,7 +560,13 @@ where
         count += 1;
         prev_lo = r.start;
     }
-    w.varint(ty::ACK)?;
+    match path {
+        Some(path) => {
+            w.varint(ty::PATH_ACK)?;
+            w.varint(path.into())?;
+        }
+        None => w.varint(ty::ACK)?,
+    }
     w.varint(largest)?;
     w.varint(delay)?;
     w.varint(count)?;
@@ -548,6 +683,101 @@ mod tests {
         let got: Vec<_> = a.ranges().collect();
         assert_eq!(got, [(10, 19), (5, 5), (0, 2)]);
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn multipath_frames() {
+        let encode = |words: &[u64], tail: &[u8]| {
+            let mut buf = [0u8; 96];
+            let mut w = Writer::new(&mut buf);
+            for &v in words {
+                w.varint(v).unwrap();
+            }
+            w.bytes(tail).unwrap();
+            w.written().to_vec()
+        };
+        // Type codepoints as assigned by IANA (RFC 10069 §6), all two bytes.
+        assert_eq!(encode(&[ty::PATH_ABANDON], &[]), [0x7e, 0x75]);
+        assert_eq!(encode(&[ty::PATH_CIDS_BLOCKED], &[]), [0x7e, 0x7c]);
+
+        let mut rs = crate::ranges::RangeSet::<8>::new();
+        rs.insert(0, 3);
+        rs.insert(5, 6);
+        let mut buf = [0u8; 64];
+        let mut w = Writer::new(&mut buf);
+        assert_eq!(write_path_ack(&mut w, 300, rs.iter(), 7, 64).unwrap(), 5);
+        let (f, t) = parse(&mut Reader::new(w.written())).unwrap();
+        assert_eq!(t, 0x3e);
+        assert!(!f.ack_eliciting() && !f.allowed_in_handshake());
+        let Frame::PathAck { path: 300, ack } = f else {
+            panic!("{f:?}")
+        };
+        assert_eq!(ack.ranges().collect::<Vec<_>>(), [(5, 5), (0, 2)]);
+        // The size bound covers the path ID.
+        let mut w = Writer::new(&mut buf);
+        assert!(write_path_ack(&mut w, u32::MAX, rs.iter(), 7, 8).is_err());
+
+        // PATH_ACK with ECN counts, followed by another frame.
+        let bytes = encode(&[0x3f, 2, 9, 0, 0, 1, 4, 5, 6, ty::PING], &[]);
+        let mut r = Reader::new(&bytes);
+        assert!(matches!(
+            parse(&mut r).unwrap().0,
+            Frame::PathAck { path: 2, ack } if ack.largest == 9
+        ));
+        assert!(matches!(parse(&mut r).unwrap().0, Frame::Ping));
+
+        let mut cid = std::vec![4u8, 1, 2, 3, 4];
+        cid.extend([9; RESET_TOKEN_LEN]);
+        for bytes in [
+            encode(&[0x3e75, 1, 0x3e], &[]),
+            encode(&[0x3e76, 1, 2], &[]),
+            encode(&[0x3e77, 1, 2], &[]),
+            encode(&[0x3e78, 1, 2, 1], &cid),
+            encode(&[0x3e79, 1, 2], &[]),
+            encode(&[0x3e7a, 1], &[]),
+            encode(&[0x3e7b, 1], &[]),
+            encode(&[0x3e7c, 1, 2], &[]),
+        ] {
+            let mut r = Reader::new(&bytes);
+            let (f, _) = parse(&mut r).unwrap();
+            assert!(r.is_empty(), "{f:?}");
+            assert!(f.ack_eliciting() && !f.allowed_in_handshake());
+            match f {
+                Frame::PathAbandon {
+                    path: 1,
+                    code: code::APPLICATION_ABANDON_PATH,
+                }
+                | Frame::PathStatus {
+                    path: 1, seq: 2, ..
+                }
+                | Frame::PathNewConnectionId {
+                    path: 1,
+                    seq: 2,
+                    retire_prior_to: 1,
+                    cid: [1, 2, 3, 4],
+                    ..
+                }
+                | Frame::PathRetireConnectionId { path: 1, seq: 2 }
+                | Frame::MaxPathId(1)
+                | Frame::PathsBlocked(1)
+                | Frame::PathCidsBlocked {
+                    path: 1,
+                    next_seq: 2,
+                } => {}
+                f => panic!("{f:?}"),
+            }
+            for cut in 0..bytes.len() {
+                let e = parse(&mut Reader::new(&bytes[..cut])).unwrap_err();
+                assert_eq!(e.code, code::FRAME_ENCODING_ERROR);
+            }
+        }
+        // The same connection ID rules as NEW_CONNECTION_ID.
+        for bad in [
+            encode(&[0x3e78, 1, 0, 1], &cid),
+            encode(&[0x3e78, 1, 0, 0], &[0; 17]),
+        ] {
+            assert!(parse(&mut Reader::new(&bad)).is_err());
+        }
     }
 
     #[test]

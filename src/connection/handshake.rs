@@ -62,8 +62,8 @@ impl HandshakeState {
     };
 }
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
-    Connection<'a, S, B, P, D>
+impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
+    Connection<'a, S, B, P, D, M>
 {
     pub(super) fn on_crypto(
         &mut self,
@@ -317,6 +317,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             }
             self.peer_cids.reset_token = p.stateless_reset_token;
         }
+        self.enable_multipath(p.initial_max_path_id)?;
         self.path.peer_disable_migration = p.disable_active_migration;
         self.flow.peer_max = p.initial_max_data;
         self.stream_limits.peer_max = [p.initial_max_streams_bidi, p.initial_max_streams_uni];
@@ -341,7 +342,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         self.handshake.confirmed = true;
         self.handshake.peer_validated_us = true;
         self.handshake.confirmed_event = true;
-        self.issue_local_cid();
+        self.issue_local_cids();
         self.discard_space(Initial);
         self.discard_space(Handshake);
         self.release_crypto_buffers();

@@ -34,7 +34,7 @@ fn mutated_datagrams_never_panic() {
         let mut buf = [0u8; 1500];
         // Capture a few genuine datagrams from each side, mutate and replay them.
         for _ in 0..6 {
-            if let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
+            if let Some((_, n)) = p.client.poll_transmit(p.now, &mut buf) {
                 let orig = buf[..n].to_vec();
                 if !p.accepted {
                     let mut d = orig.clone();
@@ -51,22 +51,22 @@ fn mutated_datagrams_never_panic() {
                         if x.next().is_multiple_of(5) {
                             d.truncate((x.next() as usize) % d.len());
                         }
-                        p.server.handle_datagram(p.now, &mut d);
+                        p.server.handle_datagram(p.now, PathId::INITIAL, &mut d);
                     }
                     let mut d = orig.clone();
-                    p.server.handle_datagram(p.now, &mut d);
+                    p.server.handle_datagram(p.now, PathId::INITIAL, &mut d);
                 }
             }
-            while let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
+            while let Some((_, n)) = p.server.poll_transmit(p.now, &mut buf) {
                 let orig = buf[..n].to_vec();
                 for _ in 0..4 {
                     let mut d = orig.clone();
                     let i = (x.next() as usize) % d.len();
                     d[i] ^= 1 << (x.next() % 8);
-                    p.client.handle_datagram(p.now, &mut d);
+                    p.client.handle_datagram(p.now, PathId::INITIAL, &mut d);
                 }
                 let mut d = orig;
-                p.client.handle_datagram(p.now, &mut d);
+                p.client.handle_datagram(p.now, PathId::INITIAL, &mut d);
             }
             // pure garbage, sometimes with a valid-looking first byte
             let len = 1 + (x.next() as usize % 1400);
@@ -74,8 +74,9 @@ fn mutated_datagrams_never_panic() {
             if round % 2 == 0 {
                 g[0] = 0x40 | (g[0] & 0x3f);
             }
-            p.client.handle_datagram(p.now, &mut g.clone());
-            p.server.handle_datagram(p.now, &mut g);
+            p.client
+                .handle_datagram(p.now, PathId::INITIAL, &mut g.clone());
+            p.server.handle_datagram(p.now, PathId::INITIAL, &mut g);
             p.now = p.now.add_us(10_000);
             p.client.handle_timeout(p.now);
             p.server.handle_timeout(p.now);
@@ -118,12 +119,13 @@ fn established_connection_survives_corrupt_datagrams() {
     // invalid authentication tag, then intact. Advance simulated time for ACKs.
     let deadline = p.now.add_us(5_000_000);
     while !client_fin {
-        while let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
+        while let Some((_, n)) = p.client.poll_transmit(p.now, &mut buf) {
             let mut bad = buf[..n].to_vec();
             bad[n - 1] ^= 1;
-            p.server.handle_datagram(p.now, &mut bad);
+            p.server.handle_datagram(p.now, PathId::INITIAL, &mut bad);
             assert_eq!(p.server.close_reason(), None);
-            p.server.handle_datagram(p.now, &mut buf[..n]);
+            p.server
+                .handle_datagram(p.now, PathId::INITIAL, &mut buf[..n]);
             corrupted[0] += 1;
         }
         while p.server.poll_event().is_some() {}
@@ -138,12 +140,13 @@ fn established_connection_survives_corrupt_datagrams() {
                 );
             }
         }
-        while let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
+        while let Some((_, n)) = p.server.poll_transmit(p.now, &mut buf) {
             let mut bad = buf[..n].to_vec();
             bad[n - 1] ^= 1;
-            p.client.handle_datagram(p.now, &mut bad);
+            p.client.handle_datagram(p.now, PathId::INITIAL, &mut bad);
             assert_eq!(p.client.close_reason(), None);
-            p.client.handle_datagram(p.now, &mut buf[..n]);
+            p.client
+                .handle_datagram(p.now, PathId::INITIAL, &mut buf[..n]);
             corrupted[1] += 1;
         }
         while p.client.poll_event().is_some() {}

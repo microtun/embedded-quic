@@ -31,8 +31,8 @@ impl PeerCids {
     };
 }
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
-    Connection<'a, S, B, P, D>
+impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
+    Connection<'a, S, B, P, D, M>
 {
     /// NEW_CONNECTION_ID (RFC 9000 §5.1.1, §19.15). We advertise
     /// active_connection_id_limit = 2, so we hold the active CID plus at most
@@ -44,7 +44,8 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         cid: &[u8],
         token: [u8; RESET_TOKEN_LEN],
     ) -> Result<(), TransportError> {
-        if self.dcid.is_empty() {
+        // An unused multipath path starts without a connection ID.
+        if self.dcid.is_empty() && self.path_id() == 0 {
             return Err(TransportError::proto(
                 "NEW_CONNECTION_ID with zero-length cid",
             ));
@@ -53,6 +54,20 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         // A retransmitted NEW_CONNECTION_ID must never resurrect a CID we
         // already used and retired (especially after moving to another path).
         if self.peer_cids.retired.contains(seq) {
+            return Ok(());
+        }
+        if self.peer_cid_used_elsewhere(&cid, &token) {
+            return Err(TransportError::proto("cid or reset token reuse"));
+        }
+        if self.dcid.is_empty() {
+            self.peer_cids.max_retire_prior_to =
+                self.peer_cids.max_retire_prior_to.max(retire_prior_to);
+            if seq < self.peer_cids.max_retire_prior_to {
+                return self.queue_retire(seq);
+            }
+            self.dcid = cid;
+            self.peer_cids.seq = seq;
+            self.peer_cids.reset_token = Some(token);
             return Ok(());
         }
         // Retransmission of a CID we hold: must be identical.

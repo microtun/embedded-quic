@@ -557,8 +557,9 @@ fn flush_client<const S: usize, const B: usize, const P: usize>(
 ) -> usize {
     let mut buf = [0u8; 1500];
     let mut n = 0;
-    while let Some(len) = p.client.poll_transmit(p.now, &mut buf) {
-        p.server.handle_datagram(p.now, &mut buf[..len]);
+    while let Some((_, len)) = p.client.poll_transmit(p.now, &mut buf) {
+        p.server
+            .handle_datagram(p.now, PathId::INITIAL, &mut buf[..len]);
         n += 1;
     }
     n
@@ -591,11 +592,12 @@ fn full_send_buffer_elicits_immediate_ack() {
     // two ack-eliciting packets and acknowledges without waiting.
     assert_eq!(p.client.stream_write(id, &[2; 600], false).unwrap(), 512);
     assert_eq!(flush_client(&mut p), 2);
-    let len = p
+    let (_, len) = p
         .server
         .poll_transmit(p.now, &mut buf)
         .expect("receiver should ACK immediately");
-    p.client.handle_datagram(p.now, &mut buf[..len]);
+    p.client
+        .handle_datagram(p.now, PathId::INITIAL, &mut buf[..len]);
     assert_eq!(p.client.stats().bytes_in_flight, 0);
 }
 
@@ -665,9 +667,10 @@ fn window_tracks_flight_for_slow_sender(cubic: bool) {
     let mut sent = 0;
     for _ in 0..3000 {
         while p.client.stream_write(id, &chunk, false).unwrap_or(0) > 0 {}
-        if let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
+        if let Some((_, n)) = p.client.poll_transmit(p.now, &mut buf) {
             sent += 1;
-            p.server.handle_datagram(p.now, &mut buf[..n]);
+            p.server
+                .handle_datagram(p.now, PathId::INITIAL, &mut buf[..n]);
         }
         max_flight = max_flight.max(p.client.stats().bytes_in_flight);
         while let Ok((n, _)) = p.server.stream_read(id, &mut rbuf) {
@@ -676,8 +679,9 @@ fn window_tracks_flight_for_slow_sender(cubic: bool) {
             }
         }
         p.server.handle_timeout(p.now);
-        while let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
-            p.client.handle_datagram(p.now, &mut buf[..n]);
+        while let Some((_, n)) = p.server.poll_transmit(p.now, &mut buf) {
+            p.client
+                .handle_datagram(p.now, PathId::INITIAL, &mut buf[..n]);
         }
         p.now = p.now.add_us(1000);
         p.client.handle_timeout(p.now);

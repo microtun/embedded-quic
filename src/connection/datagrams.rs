@@ -36,8 +36,8 @@ impl<const D: usize> Datagrams<D> {
 const PACKET_FRAME_ROOM: usize =
     MAX_DATAGRAM - (1 + crate::types::MAX_CID_LEN + packet::MAX_PN_LEN) - TAG_LEN;
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
-    Connection<'a, S, B, P, D>
+impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
+    Connection<'a, S, B, P, D, M>
 {
     /// Our max_datagram_frame_size transport parameter. Any frame up to this
     /// size, even one without a Length field, has a payload that fits the

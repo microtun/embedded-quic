@@ -17,7 +17,8 @@ fn cfgs() -> (&'static Config<'static>, &'static Config<'static>) {
 /// Feed `datagram` to the server and return how its drop counts changed.
 fn server_drops(p: &mut Pair, mut datagram: Vec<u8>) -> (DropCounts, DropCounts) {
     let before = p.server.stats().dropped;
-    p.server.handle_datagram(p.now, &mut datagram);
+    p.server
+        .handle_datagram(p.now, PathId::INITIAL, &mut datagram);
     (before, p.server.stats().dropped)
 }
 
@@ -32,7 +33,7 @@ fn connection_counts_drops_by_reason() {
     let id = p.client.open_bidi().unwrap();
     p.client.stream_write(id, b"hello", false).unwrap();
     let mut buf = [0u8; 1500];
-    let n = p.client.poll_transmit(p.now, &mut buf).unwrap();
+    let (_, n) = p.client.poll_transmit(p.now, &mut buf).unwrap();
     let genuine = buf[..n].to_vec();
 
     let (before, after) = server_drops(&mut p, genuine.clone());
@@ -115,7 +116,7 @@ fn endpoint_counts_drops_by_reason() {
     let mut client = Box::new(Connection::<'static, 4, 2048>::new());
     client.connect(c, Instant(0), rng).unwrap();
     let mut buf = [0u8; 1500];
-    let n = client.poll_transmit(Instant(0), &mut buf).unwrap();
+    let (_, n) = client.poll_transmit(Instant(0), &mut buf).unwrap();
 
     // The real Initial is accepted; the same connection ID from another
     // address before the handshake completes is not.
@@ -133,7 +134,7 @@ fn endpoint_counts_drops_by_reason() {
     // A second client finds the only slot taken.
     let mut other = Box::new(Connection::<'static, 4, 2048>::new());
     other.connect(c, Instant(0), rng).unwrap();
-    let n = other.poll_transmit(Instant(0), &mut buf).unwrap();
+    let (_, n) = other.poll_transmit(Instant(0), &mut buf).unwrap();
     assert_eq!(
         ep.handle_datagram(Instant(0), 3, &mut buf[..n], &mut reply, rng),
         Handled::Dropped

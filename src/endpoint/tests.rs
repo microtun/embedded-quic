@@ -1,5 +1,6 @@
 use super::retry::{MAX_RETRY_PACKET_LEN, RETRY_TOKEN_LIFETIME_MS};
 use super::*;
+use crate::PathId;
 use crate::crypto;
 use crate::packet::{self, HeaderForm, LongType, VERSION_1, VERSION_2, Version};
 
@@ -57,7 +58,7 @@ mod admission_tests {
             .connect(&client_cfg, Instant(0), |b| b.fill(7))
             .unwrap();
         let mut buf = [0; MIN_INITIAL_SIZE];
-        let n = client.poll_transmit(Instant(0), &mut buf).unwrap();
+        let (_, n) = client.poll_transmit(Instant(0), &mut buf).unwrap();
         assert_eq!(n, MIN_INITIAL_SIZE);
         assert!(matches!(
             peek(&buf[..n]),
@@ -83,9 +84,9 @@ mod admission_tests {
         };
         let mut now = Instant(0);
         loop {
-            while let Some(n) = client.poll_transmit(now, &mut buf) {
+            while let Some((_, n)) = client.poll_transmit(now, &mut buf) {
                 let mut copy = buf;
-                direct.handle_datagram(now, &mut copy[..n]);
+                direct.handle_datagram(now, PathId::INITIAL, &mut copy[..n]);
                 let outcome = ep.handle_datagram(now, 1, &mut buf[..n], &mut reply, |b| b.fill(8));
                 assert_eq!(outcome, Handled::Delivered(h));
             }
@@ -113,7 +114,7 @@ mod admission_tests {
             if e.code == 0x178 && e.reason == "tls: no common ALPN"));
         let (to, n) = ep.poll_transmit(now, &mut buf).unwrap();
         assert_eq!(to, 1);
-        client.handle_datagram(now, &mut buf[..n]);
+        client.handle_datagram(now, PathId::INITIAL, &mut buf[..n]);
         assert_eq!(
             client.close_reason(),
             Some(crate::CloseReason::Peer {
@@ -140,7 +141,7 @@ mod admission_tests {
             .connect(&client_cfg, Instant(0), |b| b.fill(7))
             .unwrap();
         let mut original = [0; MIN_INITIAL_SIZE];
-        let n = client.poll_transmit(Instant(0), &mut original).unwrap();
+        let (_, n) = client.poll_transmit(Instant(0), &mut original).unwrap();
         assert_eq!(n, MIN_INITIAL_SIZE);
         let mut ep = Endpoint::new(&server_cfg, ArrayStore::<u8, 1, 1, 64>::new());
         let mut reply = [0; 64];
@@ -241,7 +242,7 @@ mod admission_tests {
         let mut ep = Endpoint::new(sc, ArrayStore::<u8, 1, 1, 64>::new());
         let mut buf = [0; MIN_INITIAL_SIZE];
         let mut reply = [0; MAX_RETRY_PACKET_LEN];
-        let n = client.poll_transmit(Instant(0), &mut buf).unwrap();
+        let (_, n) = client.poll_transmit(Instant(0), &mut buf).unwrap();
         let Handled::Accepted(h) =
             ep.handle_datagram(Instant(0), 1, &mut buf[..n], &mut reply, counter_rng())
         else {
@@ -298,7 +299,7 @@ mod admission_tests {
         ep.set_retry(Some(RetryTokens::new([9; 32])));
         let mut buf = [0u8; 1500];
         let mut reply = [0u8; MAX_RETRY_PACKET_LEN];
-        let n = client.poll_transmit(Instant(0), &mut buf).unwrap();
+        let (_, n) = client.poll_transmit(Instant(0), &mut buf).unwrap();
         let odcid = ConnectionId::new(packet::parse_header(&buf[..n], LOCAL_CID_LEN).unwrap().dcid)
             .unwrap();
         let Handled::Reply(r) =
@@ -312,7 +313,7 @@ mod admission_tests {
         // client must ignore later Retries (RFC 9000 §17.2.5.2).
         let mut stray = [0u8; MAX_RETRY_PACKET_LEN];
         let mut stray_len = None;
-        while let Some(n) = client.poll_transmit(Instant(0), &mut buf) {
+        while let Some((_, n)) = client.poll_transmit(Instant(0), &mut buf) {
             let Handled::Reply(r) =
                 ep.handle_datagram(Instant(0), 1, &mut buf[..n], &mut stray, counter_rng())
             else {
@@ -333,13 +334,13 @@ mod admission_tests {
         let tag_at = r - crypto::TAG_LEN;
         let tag = crypto::retry_tag(wrong_version, odcid.as_slice(), &wrong[..tag_at]).unwrap();
         wrong[tag_at..r].copy_from_slice(&tag);
-        client.handle_datagram(Instant(1), &mut wrong[..r]);
+        client.handle_datagram(Instant(1), PathId::INITIAL, &mut wrong[..r]);
         assert!(client.poll_transmit(Instant(1), &mut buf).is_none());
-        client.handle_datagram(Instant(1), &mut reply[..r]);
+        client.handle_datagram(Instant(1), PathId::INITIAL, &mut reply[..r]);
         if let Some(n) = stray_len {
             let accepted_retry = client.retry_scid_for_test();
             assert!(accepted_retry.is_some());
-            client.handle_datagram(Instant(1), &mut stray[..n]);
+            client.handle_datagram(Instant(1), PathId::INITIAL, &mut stray[..n]);
             assert_eq!(
                 client.retry_scid_for_test(),
                 accepted_retry,
@@ -350,7 +351,7 @@ mod admission_tests {
         let mut accepted = None;
         // Fragmented hellos and authentication flights can need several bursts.
         for _ in 0..2000 {
-            while let Some(n) = client.poll_transmit(now, &mut buf) {
+            while let Some((_, n)) = client.poll_transmit(now, &mut buf) {
                 match ep.handle_datagram(now, 1, &mut buf[..n], &mut reply, counter_rng()) {
                     Handled::Accepted(h) => accepted = Some(h),
                     Handled::Reply(_) => panic!("second Retry"),
@@ -358,7 +359,7 @@ mod admission_tests {
                 }
             }
             while let Some((_, n)) = ep.poll_transmit(now, &mut buf) {
-                client.handle_datagram(now, &mut buf[..n]);
+                client.handle_datagram(now, PathId::INITIAL, &mut buf[..n]);
             }
             now = now.add_us(1000);
             if client.is_handshake_confirmed() {
@@ -392,7 +393,7 @@ mod admission_tests {
             ..AdmissionLimits::DEFAULT
         });
         let mut first = [0u8; 1500];
-        let n = client.poll_transmit(Instant(0), &mut first).unwrap();
+        let (_, n) = client.poll_transmit(Instant(0), &mut first).unwrap();
         let mut reply = [0u8; MAX_RETRY_PACKET_LEN];
         let no_rng = |_: &mut [u8]| -> () { panic!("RNG drawn past the Retry budget") };
         for from in [1, 2] {
@@ -430,9 +431,9 @@ mod admission_tests {
         // With the Retry budget exhausted, a client holding a valid token is
         // still admitted: the two budgets are independent.
         let now = window.add_us(1);
-        client.handle_datagram(now, &mut reply[..r]);
+        client.handle_datagram(now, PathId::INITIAL, &mut reply[..r]);
         let mut second = [0u8; 1500];
-        let n = client.poll_transmit(now, &mut second).unwrap();
+        let (_, n) = client.poll_transmit(now, &mut second).unwrap();
         assert!(matches!(
             ep.handle_datagram(now, 1, &mut second[..n], &mut reply, counter_rng()),
             Handled::Accepted(_)
@@ -448,7 +449,7 @@ mod admission_tests {
         ep.set_retry(Some(RetryTokens::new([9; 32])));
         ep.set_retry_limit(0);
         let mut d = [0u8; 1500];
-        let n = client.poll_transmit(Instant(0), &mut d).unwrap();
+        let (_, n) = client.poll_transmit(Instant(0), &mut d).unwrap();
         let mut reply = [0u8; MAX_RETRY_PACKET_LEN];
         assert_eq!(
             ep.handle_datagram(Instant(0), 1, &mut d[..n], &mut reply, counter_rng()),
@@ -474,7 +475,7 @@ mod admission_tests {
         let mut reply = [0u8; MAX_RETRY_PACKET_LEN];
         let mut accepted = None;
         loop {
-            while let Some(n) = client.poll_transmit(*now, &mut buf) {
+            while let Some((_, n)) = client.poll_transmit(*now, &mut buf) {
                 if let Handled::Accepted(h) =
                     ep.handle_datagram(*now, from, &mut buf[..n], &mut reply, |b| b.fill(8))
                 {
@@ -508,7 +509,7 @@ mod admission_tests {
         let mut now = Instant(0);
         let mut busy = None;
         for _ in 0..2000 {
-            while let Some(n) = client.poll_transmit(now, &mut buf) {
+            while let Some((_, n)) = client.poll_transmit(now, &mut buf) {
                 if let Handled::Accepted(h) =
                     ep.handle_datagram(now, 1, &mut buf[..n], &mut reply, counter_rng())
                 {
@@ -516,7 +517,7 @@ mod admission_tests {
                 }
             }
             while let Some((_, n)) = ep.poll_transmit(now, &mut buf) {
-                client.handle_datagram(now, &mut buf[..n]);
+                client.handle_datagram(now, PathId::INITIAL, &mut buf[..n]);
             }
             if client.is_handshake_confirmed()
                 && ep
@@ -598,7 +599,7 @@ mod admission_tests {
         let mut client = Connection::<1, 64>::new();
         client.connect(cc, Instant(0), counter_rng()).unwrap();
         let mut first = [0u8; 1500];
-        let n = client.poll_transmit(Instant(0), &mut first).unwrap();
+        let (_, n) = client.poll_transmit(Instant(0), &mut first).unwrap();
         assert_eq!(
             rt.validate(Instant(0), &1u8, &first[..n]),
             TokenCheck::Absent
@@ -607,9 +608,9 @@ mod admission_tests {
         let r = rt
             .write_retry(Instant(0), &1u8, &first[..n], &[5; 8], &mut retry)
             .unwrap();
-        client.handle_datagram(Instant(1), &mut retry[..r]);
+        client.handle_datagram(Instant(1), PathId::INITIAL, &mut retry[..r]);
         let mut second = [0u8; 1500];
-        let n = client.poll_transmit(Instant(1), &mut second).unwrap();
+        let (_, n) = client.poll_transmit(Instant(1), &mut second).unwrap();
         let d = &second[..n];
         let h = packet::parse_header(d, LOCAL_CID_LEN).unwrap();
         let odcid = packet::parse_header(&first, LOCAL_CID_LEN).unwrap().dcid;

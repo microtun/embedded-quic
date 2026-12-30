@@ -237,7 +237,7 @@ fn endpoint_carries_datagram_capacity() {
     let mut reply = [0u8; 1500];
     let mut sent = false;
     for _ in 0..400 {
-        while let Some(n) = client.poll_transmit(now, &mut buf) {
+        while let Some((_, n)) = client.poll_transmit(now, &mut buf) {
             match ep.handle_datagram(now, 1, &mut buf[..n], &mut reply, rng) {
                 Handled::Accepted(h) | Handled::Delivered(h) => handle = Some(h),
                 other => panic!("{other:?}"),
@@ -245,7 +245,7 @@ fn endpoint_carries_datagram_capacity() {
         }
         while let Some((to, n)) = ep.poll_transmit(now, &mut buf) {
             assert_eq!(to, 1);
-            client.handle_datagram(now, &mut buf[..n]);
+            client.handle_datagram(now, PathId::INITIAL, &mut buf[..n]);
         }
         while let Some((h, e)) = ep.poll_event() {
             if e == Event::DatagramReceived {

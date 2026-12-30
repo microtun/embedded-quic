@@ -154,6 +154,15 @@ impl CandidatePath {
         }
     }
 
+    /// When the attempt next needs attention.
+    fn timer(&self) -> Instant {
+        if !self.mtu_validated && self.attempts < PATH_ATTEMPTS && self.retry_armed {
+            self.expires.min(self.next_probe)
+        } else {
+            self.expires
+        }
+    }
+
     fn allowance(&self) -> u64 {
         if self.reachable {
             u64::MAX
@@ -273,6 +282,14 @@ pub enum Event {
     /// One or more datagrams arrived; drain them with
     /// [`Connection::datagram_recv`]. Reported again only after more arrive.
     DatagramReceived,
+    /// A path besides the initial one passed validation and carries data. On a
+    /// client it is one from [`Connection::open_path`], on a server one that
+    /// the client opened.
+    PathOpened(MultipathId),
+    /// A path is no longer used: we or the peer abandoned it, or it could not
+    /// be validated. `code` is the reason given, one of the codes for
+    /// PATH_ABANDON in [`code`](crate::code) or `NO_ERROR`.
+    PathClosed { id: MultipathId, code: u64 },
     /// The connection ended. No further events follow.
     Closed(CloseReason),
 }
@@ -477,6 +494,23 @@ impl Space {
         last_ack_eliciting_tx: Instant(0),
         probes: 0,
     };
+
+    fn ack_due(&self) -> bool {
+        self.ack_unsent && self.ack_now
+    }
+
+    /// ACK Delay field for an acknowledgment of 1-RTT packets sent now.
+    fn app_ack_delay(&self, now: Instant) -> u64 {
+        now.since(self.largest_rx_time) >> ACK_DELAY_EXPONENT
+    }
+
+    /// An ACK frame with everything received so far is on its way.
+    fn on_ack_written(&mut self) {
+        self.ack_unsent = false;
+        self.ack_now = false;
+        self.ack_eliciting_rx = 0;
+        self.ack_deadline = None;
+    }
 }
 
 struct LevelKeys {
@@ -919,7 +953,9 @@ impl HandshakeSink for Sink<'_> {
     }
 }
 
-/// Statistics snapshot.
+/// Statistics snapshot. The RTT and congestion figures are those of the
+/// initial path or, once that is abandoned, of the path that data prefers;
+/// see [`Connection::path_stats`] for each path's own. Counts cover all paths.
 #[derive(Clone, Copy, Debug, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Stats {
@@ -955,6 +991,9 @@ pub struct Stats {
 ///   bytes of the queue. 0 (the default) disables datagram support and
 ///   reserves no queue space; otherwise at least 64. See
 ///   [`datagram_send`](Self::datagram_send).
+/// * `M`: paths that may be used besides the initial one, max 7 (RFC 10069).
+///   0 (the default) disables multipath and reserves no space for it. See
+///   [`open_path`](Self::open_path).
 ///
 /// See the README for choosing capacities based on bandwidth-delay product.
 ///
@@ -969,6 +1008,7 @@ pub struct Connection<
     const B: usize = 2048,
     const P: usize = 48,
     const D: usize = 0,
+    const M: usize = 0,
 > {
     cfg: Option<&'a Config<'a>>,
     version: Version,
@@ -1008,12 +1048,13 @@ pub struct Connection<
     timers: Timers,
     close: CloseState,
     path: PathState,
+    mp: Multipath<P, M>,
     stats: Stats,
     datagrams: Datagrams<D>,
 }
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize> Default
-    for Connection<'a, S, B, P, D>
+impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize> Default
+    for Connection<'a, S, B, P, D, M>
 {
     fn default() -> Self {
         Self::new()
@@ -1026,6 +1067,7 @@ mod handshake;
 mod keys;
 mod lifecycle;
 mod loss;
+mod multipath;
 mod path;
 mod rx;
 mod streams;
@@ -1036,12 +1078,14 @@ use cid::PeerCids;
 use datagrams::Datagrams;
 use handshake::HandshakeState;
 use lifecycle::{CloseFrame, CloseState};
+pub use multipath::PathStats;
+use multipath::{Multipath, Stage};
 use path::PathState;
 use streams::{ClosedStreams, FlowControl, StreamLimits};
 use timers::Timers;
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
-    Connection<'a, S, B, P, D>
+impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
+    Connection<'a, S, B, P, D, M>
 {
     /// An idle connection. `const`, so it can be initialized in static storage.
     pub const fn new() -> Self {
@@ -1080,6 +1124,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             timers: Timers::NEW,
             close: CloseState::NEW,
             path: PathState::NEW,
+            mp: Multipath::new(),
             stats: Stats {
                 smoothed_rtt_us: 0,
                 min_rtt_us: 0,
@@ -1121,6 +1166,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         self.tls.clear_secrets();
         self.path.secret.zeroize();
         self.path.candidate = None;
+        self.mp.clear_candidates();
     }
 
     fn cfg(&self) -> &'a Config<'a> {
@@ -1223,6 +1269,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         self.timers = Timers::new(cfg.idle_timeout_ms * 1000, now);
         self.close = CloseState::NEW;
         self.path = PathState::NEW;
+        self.mp.reset();
         self.stats = Stats::default();
         self.datagrams.reset();
         Ok(())
@@ -1266,6 +1313,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         p.initial_scid = Some(self.scid);
         p.version_information = Some(VersionInformation::local(self.version, self.cfg().versions));
         p.max_datagram_frame_size = Self::LOCAL_MAX_DATAGRAM_FRAME;
+        p.initial_max_path_id = Self::INITIAL_MAX_PATH_ID;
         self.local_tp
             .resize(LOCAL_TP_CAPACITY, 0)
             .expect("inline capacity");
@@ -1444,7 +1492,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         self.encode_local_tp();
         self.tls.start_server(random, *x);
         drop(x);
-        self.handle_datagram(now, datagram);
+        self.handle_datagram(now, PathId::INITIAL, datagram);
         // Reject undecryptable Initials, but retain local fatal errors long
         // enough to send their protected CONNECTION_CLOSE. largest_rx is
         // only updated after successful frame processing, so cannot serve
@@ -1555,10 +1603,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
     }
     pub fn stats(&self) -> Stats {
         let mut s = self.stats;
-        s.smoothed_rtt_us = self.recovery.rtt.smoothed;
-        s.min_rtt_us = self.recovery.rtt.min;
-        s.cwnd = self.recovery.cc.window;
-        s.bytes_in_flight = self.recovery.cc.in_flight;
+        (s.smoothed_rtt_us, s.min_rtt_us, s.cwnd, s.bytes_in_flight) = self.primary_path_stats();
         s
     }
 }

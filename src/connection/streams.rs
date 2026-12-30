@@ -66,8 +66,8 @@ impl<const S: usize> ClosedStreams<S> {
     };
 }
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
-    Connection<'a, S, B, P, D>
+impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
+    Connection<'a, S, B, P, D, M>
 {
     pub(super) fn find_stream(&self, id: u64) -> Option<usize> {
         self.streams.iter().position(|s| s.active && s.id == id)

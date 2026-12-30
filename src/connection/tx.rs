@@ -2,8 +2,8 @@
 
 use super::*;
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
-    Connection<'a, S, B, P, D>
+impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
+    Connection<'a, S, B, P, D, M>
 {
     pub(super) fn tx_ready(&self, sp: PacketSpace) -> bool {
         match sp {
@@ -13,8 +13,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
     }
 
     pub(super) fn ack_due(&self, sp: PacketSpace) -> bool {
-        let s = &self.spaces[sp.index()];
-        s.ack_unsent && s.ack_now
+        self.spaces[sp.index()].ack_due() || (sp == Application && self.orphan_ack_due())
     }
 
     /// Something ack-eliciting is waiting at this level (ignoring congestion control).
@@ -25,18 +24,18 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         if sp != Application {
             return self.crypto_send.has_pending(sp);
         }
+        if self.path.response.is_some() || self.path.migration_ping || self.timers.ack_nudge_pending
+        {
+            return true;
+        }
+        // The rest can go on any path, so leave it to the best one.
+        if !self.mp.shared {
+            return false;
+        }
         if self.handshake.done_frame == Pending::Pending
-            || self.path.response.is_some()
-            || self.path.migration_ping
             || self.timers.keepalive_pending
-            || self.timers.ack_nudge_pending
-            || self
-                .path
-                .local_ids
-                .iter()
-                .flatten()
-                .any(|c| c.pending == Pending::Pending)
-            || !self.peer_cids.retire_queue.is_empty()
+            || self.cid_frames_pending()
+            || self.path_frames_pending()
             || self.flow.update_pending
             || self.stream_limits.update_pending.iter().any(|&p| p)
             || self.datagram_send_pending()
@@ -82,7 +81,11 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             self.recovery.sent[..P - PTO_RESERVE]
                 .iter()
                 .any(|p| !p.used)
-                && self.recovery.cc.available() >= MAX_DATAGRAM as u64
+                && (self.recovery.cc.available() >= MAX_DATAGRAM as u64
+                    // One packet for each PATH_CHALLENGE, even if the window is
+                    // full: the ACKs that would open it may be waiting for the
+                    // peer to validate our new address.
+                    || (sp == Application && self.path.response.is_some()))
         }
     }
 
@@ -102,39 +105,19 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         (ae || self.ack_due(sp), ae)
     }
 
-    /// Produce the next datagram to send, if any. `out` must hold at least
-    /// 1200 bytes. Returns the datagram length.
-    pub fn poll_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
-        // Legacy single-path callers cannot accidentally send a candidate
-        // probe on the wrong address. Use the path-aware API for roaming.
-        if self.path.candidate.is_some_and(|p| now >= p.expires) {
-            self.abandon_candidate(now);
+    /// Produce the next datagram to send, if any, with the network path to
+    /// send it on and its length. `out` must hold at least 1200 bytes.
+    ///
+    /// Always send on the returned path: it can be one that is still being
+    /// validated. A connection that never calls [`migrate`](Self::migrate) or
+    /// [`open_path`](Self::open_path), and whose peer never changes address,
+    /// only returns [`PathId::INITIAL`].
+    pub fn poll_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<(PathId, usize)> {
+        if let Some(probe) = self.poll_probes(now, out) {
+            return Some(probe);
         }
-        if self
-            .path
-            .candidate
-            .is_some_and(|p| p.id == self.path.active)
-            && let Some(n) = self.poll_path_probe(now, out)
-        {
-            return Some(n);
-        }
-        self.poll_active_transmit(now, out)
-    }
-
-    /// Produce the next datagram and its network path. Always use the returned
-    /// path, including for path validation traffic.
-    pub fn poll_transmit_on_path(
-        &mut self,
-        now: Instant,
-        out: &mut [u8],
-    ) -> Option<(PathId, usize)> {
-        if self.path.candidate.is_some_and(|p| now >= p.expires) {
-            self.abandon_candidate(now);
-        }
-        if let Some(p) = self.path.candidate
-            && let Some(n) = self.poll_path_probe(now, out)
-        {
-            return Some((p.id, n));
+        if self.mp.enabled {
+            return self.poll_scheduled(now, out);
         }
         self.poll_active_transmit(now, out)
             .map(|n| (self.path.active, n))
@@ -399,22 +382,24 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             } else {
                 // ACK
                 if self.spaces[sp.index()].ack_unsent && !self.spaces[sp.index()].rx.is_empty() {
-                    let delay = if sp == Application {
-                        now.since(self.spaces[sp.index()].largest_rx_time) >> ACK_DELAY_EXPONENT
-                    } else {
-                        0
-                    };
+                    let space = &self.spaces[sp.index()];
                     let max = w.remaining().min(ACK_FRAME_BUDGET);
-                    if let Ok(largest) =
-                        frame::write_ack(&mut w, self.spaces[sp.index()].rx.iter(), delay, max)
-                    {
+                    let ranges = space.rx.iter();
+                    let written = if sp != Application {
+                        frame::write_ack(&mut w, ranges, 0, max)
+                    } else if self.mp.enabled {
+                        let id = self.path_id();
+                        frame::write_path_ack(&mut w, id, ranges, space.app_ack_delay(now), max)
+                    } else {
+                        frame::write_ack(&mut w, ranges, space.app_ack_delay(now), max)
+                    };
+                    if let Ok(largest) = written {
                         ack_largest = Some(largest);
-                        let s = &mut self.spaces[sp.index()];
-                        s.ack_unsent = false;
-                        s.ack_now = false;
-                        s.ack_eliciting_rx = 0;
-                        s.ack_deadline = None;
+                        self.spaces[sp.index()].on_ack_written();
                     }
+                }
+                if sp == Application {
+                    self.write_orphan_acks(now, &mut w);
                 }
                 if self.ack_eliciting_pending(sp)
                     && self.can_send_ack_eliciting(sp)
@@ -462,7 +447,11 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
             let (header, rest) = buf.split_at_mut(hdr_len);
             let (payload, tail) = rest.split_at_mut(payload_len);
             let tag = match sp {
-                Application => self.app.as_ref().unwrap().tx.seal(pn, header, payload),
+                Application => {
+                    let path_id = self.path_id();
+                    let app = self.app.as_ref().unwrap();
+                    app.tx.seal_on_path(path_id, pn, header, payload)
+                }
                 _ => self.keys[sp.index()]
                     .as_ref()
                     .unwrap()
@@ -508,6 +497,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         if !closing && (ack_eliciting || padded) {
             rec.used = true;
             rec.space = sp;
+            rec.path = self.mp.cur() as u8;
             rec.ack_eliciting = ack_eliciting;
             rec.size = total as u16;
             rec.pn = pn;
@@ -655,8 +645,11 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         // Datagrams first: they are latency-sensitive and must fit whole, and
         // the frames below are small or can be split. Nothing is recorded in
         // `rec`, as DATAGRAM frames are never retransmitted (RFC 9221 §5.2).
-        self.write_datagram_frames(w);
-        if self.handshake.done_frame == Pending::Pending
+        if self.mp.shared {
+            self.write_datagram_frames(w);
+        }
+        if self.mp.shared
+            && self.handshake.done_frame == Pending::Pending
             && w.varint(frame::ty::HANDSHAKE_DONE).is_ok()
         {
             self.handshake.done_frame = Pending::Sent;
@@ -672,36 +665,77 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         if self.path.migration_ping && w.varint(frame::ty::PING).is_ok() {
             self.path.migration_ping = false;
         }
-        // NEW_CONNECTION_ID: type, sequence, retire-prior-to (0), CID length, CID, token.
-        if w.remaining()
-            >= 1 + crate::codec::MAX_VARINT_LEN + 1 + 1 + LOCAL_CID_LEN + RESET_TOKEN_LEN
-            && let Some(c) = self
-                .path
-                .local_ids
-                .iter_mut()
-                .flatten()
-                .find(|c| c.pending == Pending::Pending)
-        {
-            let _ = w.varint(frame::ty::NEW_CONNECTION_ID);
-            let _ = w.varint(c.seq);
-            let _ = w.varint(0);
-            let _ = w.u8(LOCAL_CID_LEN as u8);
-            let _ = w.bytes(c.cid.as_slice());
-            let _ = w.bytes(&c.token);
-            c.pending = Pending::Sent;
-            rec.ctrl |= ctrl::NEW_CID;
-            rec.new_cid_seq = c.seq;
+        if self.mp.shared {
+            self.write_shared_frames(w, rec);
         }
-        if rec.ctrl & ctrl::RETIRE_CID == 0
-            && let Some(&seq) = self.peer_cids.retire_queue.front()
-            && w.remaining() >= frame::ONE_VARINT_FRAME_LEN
-        {
-            let _ = w.varint(frame::ty::RETIRE_CONNECTION_ID);
-            let _ = w.varint(seq);
-            let _ = self.peer_cids.retire_queue.pop_front();
-            rec.ctrl |= ctrl::RETIRE_CID;
-            rec.retire_seq = seq;
+        if self.timers.ack_nudge_pending && w.varint(frame::ty::PING).is_ok() {
+            self.timers.ack_nudge_pending = false;
         }
+        if self.spaces[Application.index()].probes > 0 && w.is_empty() {
+            let _ = w.varint(frame::ty::PING);
+        }
+    }
+
+    /// NEW_CONNECTION_ID and RETIRE_CONNECTION_ID, at most one each. With
+    /// multipath the frames name the path that the connection ID is for.
+    fn write_cid_frames(&mut self, w: &mut Writer, rec: &mut SentPacket) {
+        let multipath = self.mp.enabled;
+        // Type, path ID with multipath, and sequence number.
+        let retire_len = if multipath {
+            frame::MP_PATH_VARINT_FRAME_LEN
+        } else {
+            frame::ONE_VARINT_FRAME_LEN
+        };
+        // The same, retire-prior-to (0), CID length, CID and token.
+        let new_len = retire_len + 1 + 1 + LOCAL_CID_LEN + RESET_TOKEN_LEN;
+        for slot in 0..=M {
+            let path_id = self.mp.meta(slot).id;
+            if rec.ctrl & ctrl::NEW_CID == 0
+                && w.remaining() >= new_len
+                && let Some(c) = self
+                    .local_ids_mut(slot)
+                    .iter_mut()
+                    .flatten()
+                    .find(|c| c.pending == Pending::Pending)
+            {
+                if multipath {
+                    let _ = w.varint(frame::ty::PATH_NEW_CONNECTION_ID);
+                    let _ = w.varint(path_id.into());
+                } else {
+                    let _ = w.varint(frame::ty::NEW_CONNECTION_ID);
+                }
+                let _ = w.varint(c.seq);
+                let _ = w.varint(0);
+                let _ = w.u8(LOCAL_CID_LEN as u8);
+                let _ = w.bytes(c.cid.as_slice());
+                let _ = w.bytes(&c.token);
+                c.pending = Pending::Sent;
+                rec.ctrl |= ctrl::NEW_CID;
+                rec.new_cid_seq = c.seq;
+                rec.new_cid_slot = slot as u8;
+            }
+            if rec.ctrl & ctrl::RETIRE_CID == 0
+                && w.remaining() >= retire_len
+                && let Some(seq) = self.peer_cids_mut(slot).retire_queue.pop_front()
+            {
+                if multipath {
+                    let _ = w.varint(frame::ty::PATH_RETIRE_CONNECTION_ID);
+                    let _ = w.varint(path_id.into());
+                } else {
+                    let _ = w.varint(frame::ty::RETIRE_CONNECTION_ID);
+                }
+                let _ = w.varint(seq);
+                rec.ctrl |= ctrl::RETIRE_CID;
+                rec.retire_seq = seq;
+                rec.retire_slot = slot as u8;
+            }
+        }
+    }
+
+    /// Frames that can be sent on any path.
+    fn write_shared_frames(&mut self, w: &mut Writer, rec: &mut SentPacket) {
+        self.write_path_frames(w, rec);
+        self.write_cid_frames(w, rec);
         if self.flow.update_pending && w.remaining() >= frame::ONE_VARINT_FRAME_LEN {
             let _ = w.varint(frame::ty::MAX_DATA);
             let _ = w.varint(self.flow.local_max);
@@ -822,12 +856,6 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize>
         }
         if self.timers.keepalive_pending && w.varint(frame::ty::PING).is_ok() {
             self.timers.keepalive_pending = false;
-        }
-        if self.timers.ack_nudge_pending && w.varint(frame::ty::PING).is_ok() {
-            self.timers.ack_nudge_pending = false;
-        }
-        if self.spaces[Application.index()].probes > 0 && w.is_empty() {
-            let _ = w.varint(frame::ty::PING);
         }
     }
 }
