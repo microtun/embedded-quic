@@ -25,7 +25,7 @@ cargo install espflash --locked
        client 192.168.77.1:5201 --pin <hex>
    ```
 
-Add `-R` to make the board send. See the [client options](../README.md#usage).
+Add `-R` to make the board send, or `--datagram` / `-u` to benchmark QUIC DATAGRAMs (works in either direction). See the [client options](../README.md#usage).
 
 ## Network
 
@@ -47,6 +47,7 @@ EQP_AP_CHANNEL=11 EQP_CONGESTION=cubic cargo run --release --locked
 | `EQP_PORT` | 5201 | UDP port, not 67 |
 | `EQP_MAX_STREAMS` | 1 | Largest `-P` accepted, 1–8 |
 | `EQP_WINDOW` | 12288 | Send and receive buffer per stream slot, in bytes |
+| `EQP_DATAGRAM_BUFFER` | 4800 | QUIC DATAGRAM queue bytes per direction, 1154–262144; 0 disables datagram mode |
 | `EQP_PACKETS` | 40 | Sent-packet slots, 32–4096 |
 | `EQP_UDP_RX` | 8 | UDP receive queue, in datagrams |
 | `EQP_UDP_TX` | 4 | UDP transmit queue, in datagrams |
@@ -68,13 +69,14 @@ Wi-Fi, the RTOS and QUIC share one heap, made of 64 KiB of reclaimed bootloader 
 ```text
 EQP_WIFI_HEAP_KIB × 1024
   + 2 × (1 + 2 × EQP_MAX_STREAMS) × EQP_WINDOW
+  + 2 × EQP_DATAGRAM_BUFFER
   + 160 × EQP_PACKETS
   + size_of::<Conn>()
 ```
 
 The stack gets the remaining RAM. The link fails if that is under 96 KiB.
 
-- **Link fails:** lower `EQP_WINDOW`, `EQP_MAX_STREAMS`, `EQP_PACKETS` or the UDP queues.
+- **Link fails:** lower `EQP_WINDOW`, `EQP_MAX_STREAMS`, `EQP_PACKETS`, `EQP_DATAGRAM_BUFFER` or the UDP queues.
 - **`connection buffers unavailable` in the log:** the heap ran out. Raise `EQP_WIFI_HEAP_KIB`, or lower the same settings.
 
 The log reports heap use at startup, after the handshake and after each test. Stack high-water and CPU use are not measured.

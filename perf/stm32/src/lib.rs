@@ -7,7 +7,7 @@
 use embedded_quic::Connection;
 use embedded_quic_perf_common::config::stream_slots;
 
-pub use settings::{MAX_PARALLEL, PACKETS, UDP_RX, UDP_TX, WINDOW};
+pub use settings::{DATAGRAM_BUFFER, MAX_PARALLEL, PACKETS, UDP_RX, UDP_TX, WINDOW};
 
 /// Compile-time settings, from `EQP_*` environment variables at build time.
 pub mod settings {
@@ -18,4 +18,4 @@ pub mod settings {
 pub const SLOTS: usize = stream_slots(MAX_PARALLEL);
 
 /// The QUIC connection, at this build's capacities.
-pub type Conn<'a> = Connection<'a, SLOTS, WINDOW, PACKETS, 0>;
+pub type Conn<'a> = Connection<'a, SLOTS, WINDOW, PACKETS, DATAGRAM_BUFFER>;

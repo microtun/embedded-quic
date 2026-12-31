@@ -19,7 +19,7 @@ use embedded_quic_perf_common::report;
 use embedded_quic_perf_common::server::{Board as _, Server};
 use embedded_quic_perf_common::session::Session;
 use embedded_quic_perf_esp32::{
-    Conn, MAX_PARALLEL, PACKETS, QUIC_HEAP_SIZE, SLOTS, UDP_RX, UDP_TX, WINDOW, settings,
+    Conn, DATAGRAM_BUFFER, MAX_PARALLEL, PACKETS, QUIC_HEAP_SIZE, SLOTS, UDP_RX, UDP_TX, WINDOW, settings,
 };
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
@@ -55,12 +55,13 @@ async fn main(spawner: Spawner) -> ! {
     esp_rtos::start(timg0.timer0, sw_interrupt.software_interrupt0);
 
     info!(
-        "embedded-quic perf server | ESP32-C3 @ {} MHz | {=str} | S={} B={} P={} | max {} stream(s)",
+        "embedded-quic perf server | ESP32-C3 @ {} MHz | {=str} | S={} B={} P={} D={} | max {} stream(s)",
         settings::CPU_MHZ,
         if settings::CUBIC { "Cubic" } else { "NewReno" },
         SLOTS,
         WINDOW,
         PACKETS,
+        DATAGRAM_BUFFER,
         MAX_PARALLEL
     );
     info!(
@@ -155,6 +156,6 @@ async fn main(spawner: Spawner) -> ! {
 
 /// The benchmark server, with this board's capacities filled in.
 #[embassy_executor::task]
-async fn server_task(mut server: Server<Board, SLOTS, WINDOW, PACKETS>) -> ! {
+async fn server_task(mut server: Server<Board, SLOTS, WINDOW, PACKETS, DATAGRAM_BUFFER>) -> ! {
     server.run().await
 }

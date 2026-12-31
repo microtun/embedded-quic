@@ -12,8 +12,12 @@
 //!    with per-stream byte counts and FIN. The sender checks each count and
 //!    replies [`ACK`] and FIN.
 //! 4. The client closes the connection.
+//! The datagram extension uses a separate request magic, sequence-indexed
+//! messages, and a reliable end marker (see perf/README.md).
 
 use embedded_quic::StreamId;
+
+use crate::datagram;
 
 /// ALPN of protocol version 1.
 pub const ALPN: &[&[u8]] = &[b"embedded-quic-perf/1"];
@@ -62,13 +66,19 @@ pub struct Request {
     pub seconds: u32,
     pub streams: u8,
     pub reverse: bool,
+    pub datagram_size: Option<u16>,
 }
 
 impl Request {
-    /// Magic, reverse flag, stream count, two reserved zero bytes, seconds.
+    /// Stream requests retain the v1 layout; EQD1 instead carries a datagram size.
     pub fn encode(self) -> [u8; REQUEST_LEN] {
         let mut b = [0; REQUEST_LEN];
-        b[..4].copy_from_slice(REQUEST_MAGIC);
+        if let Some(size) = self.datagram_size {
+            b[..4].copy_from_slice(datagram::REQUEST_MAGIC);
+            b[6..8].copy_from_slice(&size.to_be_bytes());
+        } else {
+            b[..4].copy_from_slice(REQUEST_MAGIC);
+        }
         b[4] = self.reverse.into();
         b[5] = self.streams;
         b[8..].copy_from_slice(&self.seconds.to_be_bytes());
@@ -76,14 +86,23 @@ impl Request {
     }
 
     pub fn decode(b: &[u8]) -> Result<Self, ProtocolError> {
-        if b.len() != REQUEST_LEN || !b.starts_with(REQUEST_MAGIC) {
+        if b.len() != REQUEST_LEN
+            || !(b.starts_with(REQUEST_MAGIC) || b.starts_with(datagram::REQUEST_MAGIC))
+        {
             return Err(ProtocolError("invalid request magic/length"));
         }
-        if b[4] > 1 || b[6..8] != [0, 0] {
+        let size = u16::from_be_bytes([b[6], b[7]]);
+        let datagram_size = b.starts_with(datagram::REQUEST_MAGIC).then_some(size);
+        let valid_mode = match datagram_size {
+            Some(size) => datagram::valid_size(size) && b[5] == 1,
+            None => size == 0,
+        };
+        if b[4] > 1 || !valid_mode {
             return Err(ProtocolError("invalid request flags"));
         }
         let request = Self {
             reverse: b[4] == 1,
+            datagram_size,
             streams: b[5],
             seconds: u32::from_be_bytes([b[8], b[9], b[10], b[11]]),
         };
@@ -272,6 +291,26 @@ mod tests {
     }
 
     #[test]
+    fn datagram_request_matches_shared_vector() {
+        let request = Request {
+            seconds: 30,
+            streams: 1,
+            reverse: true,
+            datagram_size: Some(1100),
+        };
+        assert_eq!(request.encode(), vectors::DATAGRAM_REQUEST);
+        assert_eq!(Request::decode(&vectors::DATAGRAM_REQUEST).unwrap(), request);
+        let mut bad = request.encode();
+        bad[5] = 2;
+        assert!(Request::decode(&bad).is_err());
+        bad = request.encode();
+        bad[6..8].copy_from_slice(&8u16.to_be_bytes());
+        assert!(Request::decode(&bad).is_err());
+        bad[6..8].copy_from_slice(&1151u16.to_be_bytes());
+        assert!(Request::decode(&bad).is_err());
+    }
+
+    #[test]
     fn protocol_v1_matches_shared_vectors() {
         assert_eq!(ALPN, &[vectors::ALPN]);
         assert_eq!(READY, vectors::READY);
@@ -280,6 +319,7 @@ mod tests {
             seconds: 30,
             streams: 4,
             reverse: true,
+            datagram_size: None,
         };
         assert_eq!(request.encode(), vectors::REQUEST);
         assert_eq!(Request::decode(&vectors::REQUEST).unwrap(), request);
@@ -362,6 +402,7 @@ mod tests {
             seconds: 30,
             streams: 4,
             reverse: true,
+            datagram_size: None,
         };
         let b = r.encode();
         assert_eq!(b, vectors::REQUEST);

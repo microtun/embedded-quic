@@ -25,7 +25,7 @@ cargo install probe-rs-tools --locked
        client 192.168.77.1:5201 --pin <hex>
    ```
 
-Add `-R` to make the board send. See the [client options](../README.md#usage).
+Add `-R` to make the board send, or `--datagram` / `-u` to benchmark QUIC DATAGRAMs (works in either direction). See the [client options](../README.md#usage).
 
 ## Network
 
@@ -45,6 +45,7 @@ EQP_CONGESTION=cubic cargo run --release --locked
 | `EQP_PORT` | 5201 | UDP port, not 67 |
 | `EQP_MAX_STREAMS` | 1 | Largest `-P` accepted, 1–8 |
 | `EQP_WINDOW` | 45056 | Send and receive buffer per stream slot, in bytes |
+| `EQP_DATAGRAM_BUFFER` | 4800 | QUIC DATAGRAM queue bytes per direction, 1154–262144; 0 disables datagram mode |
 | `EQP_PACKETS` | 80 | Sent-packet slots, 32–4096 |
 | `EQP_UDP_RX` | 32 | UDP receive queue, in datagrams |
 | `EQP_UDP_TX` | 12 | UDP transmit queue, in datagrams |
@@ -63,7 +64,7 @@ export EQP_IDENTITY_KEY=$(openssl rand -hex 48)
 
 Everything lives in the 512 KiB of AXI SRAM, and the stack gets what the statics leave. The link fails if that is under 80 KiB.
 
-Stream buffers dominate, at `2 × (1 + 2 × EQP_MAX_STREAMS) × EQP_WINDOW` bytes: 264 KiB by default. Lower `EQP_WINDOW` when raising `EQP_MAX_STREAMS`.
+Stream buffers dominate, at `2 × (1 + 2 × EQP_MAX_STREAMS) × EQP_WINDOW` bytes: 264 KiB by default. Lower `EQP_WINDOW` when raising `EQP_MAX_STREAMS`. QUIC DATAGRAM rings add `2 × EQP_DATAGRAM_BUFFER` bytes to the statics (9600 by default); set the buffer to 0 for a stream-only build or lower the window if the stack guard fails.
 
 The log reports the stack high-water mark after the handshake and after each test.
 

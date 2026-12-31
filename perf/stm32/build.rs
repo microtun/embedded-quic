@@ -19,7 +19,7 @@ fn main() {
         fs::write(
             out.join("stack-room.x"),
             "ASSERT(_stack_start - _stack_end >= 80K, \"less than 80 KiB of RAM left for the \
-             stack: lower EQP_WINDOW, EQP_MAX_STREAMS, EQP_PACKETS, EQP_UDP_RX or EQP_UDP_TX\");\n",
+             stack: lower EQP_WINDOW, EQP_MAX_STREAMS, EQP_PACKETS, EQP_DATAGRAM_BUFFER, EQP_UDP_RX or EQP_UDP_TX\");\n",
         )
         .unwrap();
         println!("cargo:rustc-link-search={}", out.display());

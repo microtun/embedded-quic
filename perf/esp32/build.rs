@@ -13,7 +13,7 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("none") {
         fs::write(
             out.join("stack-room.x"),
-            "ASSERT(_stack_start_cpu0 - _stack_end_cpu0 >= 96K, \"less than 96 KiB of RAM left for the stack: lower EQP_WINDOW, EQP_MAX_STREAMS, EQP_PACKETS, EQP_UDP_RX, EQP_UDP_TX or EQP_WIFI_HEAP_KIB\");\n",
+            "ASSERT(_stack_start_cpu0 - _stack_end_cpu0 >= 96K, \"less than 96 KiB of RAM left for the stack: lower EQP_WINDOW, EQP_MAX_STREAMS, EQP_PACKETS, EQP_DATAGRAM_BUFFER, EQP_UDP_RX, EQP_UDP_TX or EQP_WIFI_HEAP_KIB\");\n",
         )
         .unwrap();
         fs::write(out.join("rwtext_hook.x"), "*(.text.*StreamCipherCoreWrapper*chacha*)\n*(.text.*poly1305*)\n").unwrap();

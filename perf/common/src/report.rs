@@ -104,7 +104,9 @@ pub fn efficiency(
     } else {
         ("received", udp_received)
     };
-    if let Some(pct) = app_bytes.saturating_mul(100_000).checked_div(udp_bytes) {
+    if app_bytes == 0 && udp_bytes > 0 {
+        info!("  efficiency: 0 app bytes in {} UDP payload bytes {=str} = 0.000 % (overhead undefined)", udp_bytes, direction);
+    } else if let Some(pct) = app_bytes.saturating_mul(100_000).checked_div(udp_bytes) {
         info!(
             "  efficiency: {} app bytes in {} UDP payload bytes {=str} = {} % ({} % overhead)",
             app_bytes,
@@ -132,6 +134,18 @@ pub fn efficiency(
         ),
         _ => info!("         cpu: not measured"),
     }
+}
+
+pub fn datagrams(sent: u64, received: u64, stats: &Stats) {
+    let lost = sent.saturating_sub(received);
+    info!(
+        "   datagrams: {} / {} received; {} lost ({} %)",
+        received, sent, lost, Milli(lost.saturating_mul(100_000) / sent.max(1))
+    );
+    info!(
+        "local dgrams: sent={} received={} queue_drops={}",
+        stats.datagrams_sent, stats.datagrams_received, stats.datagrams_dropped
+    );
 }
 
 pub fn quic_stats(stats: &Stats) {

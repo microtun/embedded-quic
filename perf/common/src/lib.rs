@@ -10,6 +10,7 @@
 #![no_std]
 
 pub mod config;
+pub mod datagram;
 pub mod dhcp;
 pub mod protocol;
 pub mod session;

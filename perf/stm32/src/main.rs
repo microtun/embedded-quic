@@ -22,7 +22,7 @@ use embedded_quic_perf_common::report;
 use embedded_quic_perf_common::server::Server;
 use embedded_quic_perf_common::session::Session;
 use embedded_quic_perf_stm32::{
-    Conn, MAX_PARALLEL, PACKETS, SLOTS, UDP_RX, UDP_TX, WINDOW, settings,
+    Conn, DATAGRAM_BUFFER, MAX_PARALLEL, PACKETS, SLOTS, UDP_RX, UDP_TX, WINDOW, settings,
 };
 use panic_probe as _;
 use static_cell::{ConstStaticCell, StaticCell};
@@ -78,12 +78,13 @@ fn main() -> ! {
     let buffers = board::init(&mut cp.SCB);
     let p = embassy_stm32::init(clocks());
     info!(
-        "embedded-quic perf server | NUCLEO-H753ZI @ {} MHz | {=str} | S={} B={} P={} | max {} stream(s)",
+        "embedded-quic perf server | NUCLEO-H753ZI @ {} MHz | {=str} | S={} B={} P={} D={} | max {} stream(s)",
         settings::CPU_MHZ,
         if settings::CUBIC { "Cubic" } else { "NewReno" },
         SLOTS,
         WINDOW,
         PACKETS,
+        DATAGRAM_BUFFER,
         MAX_PARALLEL
     );
     info!(
@@ -188,6 +189,6 @@ async fn start(
 
 /// The benchmark server, with this board's capacities filled in.
 #[embassy_executor::task]
-async fn server_task(mut server: Server<Board, SLOTS, WINDOW, PACKETS>) -> ! {
+async fn server_task(mut server: Server<Board, SLOTS, WINDOW, PACKETS, DATAGRAM_BUFFER>) -> ! {
     server.run().await
 }

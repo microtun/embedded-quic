@@ -21,3 +21,6 @@ pub const PAYLOAD: [(usize, u64, [u8; 8]); 4] = [
     (3, 10000, [0x9e, 0x1d, 0xf1, 0x23, 0xbd, 0xbc, 0xd3, 0xe9]),
     (7, 196561, [0x43, 0x42, 0x59, 0x73, 0x24, 0xb6, 0xee, 0x24]),
 ];
+
+// Golden EQD1 request: reverse, one logical flow, 1100-byte datagrams, 30 s.
+pub const DATAGRAM_REQUEST: [u8; 12] = *b"EQD1\x01\x01\x04\x4c\x00\x00\x00\x1e";

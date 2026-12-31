@@ -54,6 +54,10 @@ pub fn generate(d: &Defaults) -> String {
     let streams: u8 = number(b, "EQP_MAX_STREAMS", 1, |n| (1..=8).contains(n));
     let window = number(b, "EQP_WINDOW", d.window, |n| (1024..=256 * 1024).contains(n));
     let packets = number(b, "EQP_PACKETS", d.packets, |n| (32..=4096).contains(n));
+    // 0 disables datagrams for memory-constrained stream-only builds.
+    let datagram_buffer = number(b, "EQP_DATAGRAM_BUFFER", 4800usize, |n| {
+        *n == 0 || (1154..=256 * 1024).contains(n)
+    });
     let udp_rx = number(b, "EQP_UDP_RX", d.udp_rx, |n| (1..=256).contains(n));
     let udp_tx = number(b, "EQP_UDP_TX", d.udp_tx, |n| (1..=256).contains(n));
     let port: u16 = number(b, "EQP_PORT", 5201, |n| *n > 0 && *n != 67);
@@ -77,6 +81,7 @@ pub fn generate(d: &Defaults) -> String {
     writeln!(s, "pub const MAX_PARALLEL: u8 = {streams};").unwrap();
     writeln!(s, "pub const WINDOW: usize = {window};").unwrap();
     writeln!(s, "pub const PACKETS: usize = {packets};").unwrap();
+    writeln!(s, "pub const DATAGRAM_BUFFER: usize = {datagram_buffer};").unwrap();
     writeln!(s, "pub const UDP_RX: usize = {udp_rx};").unwrap();
     writeln!(s, "pub const UDP_TX: usize = {udp_tx};").unwrap();
     writeln!(s, "pub const PORT: u16 = {port};").unwrap();

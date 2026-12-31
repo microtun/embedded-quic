@@ -46,10 +46,10 @@ struct UdpCounts {
     received: u64,
 }
 
-pub struct Server<B, const SLOTS: usize, const WINDOW: usize, const PACKETS: usize> {
+pub struct Server<B, const SLOTS: usize, const WINDOW: usize, const PACKETS: usize, const D: usize> {
     pub board: B,
     pub socket: UdpSocket<'static>,
-    pub conn: &'static mut Connection<'static, SLOTS, WINDOW, PACKETS, 0>,
+    pub conn: &'static mut Connection<'static, SLOTS, WINDOW, PACKETS, D>,
     pub config: &'static Config<'static>,
     pub session: Session<'static>,
     /// Time between progress lines.
@@ -58,8 +58,8 @@ pub struct Server<B, const SLOTS: usize, const WINDOW: usize, const PACKETS: usi
     pub tx: [u8; DATAGRAM],
 }
 
-impl<B: Board, const SLOTS: usize, const WINDOW: usize, const PACKETS: usize>
-    Server<B, SLOTS, WINDOW, PACKETS>
+impl<B: Board, const SLOTS: usize, const WINDOW: usize, const PACKETS: usize, const D: usize>
+    Server<B, SLOTS, WINDOW, PACKETS, D>
 {
     /// Serves clients forever. Embassy tasks can't be generic, so each
     /// firmware wraps this in a task of its own. It borrows the server because
@@ -168,6 +168,11 @@ impl<B: Board, const SLOTS: usize, const WINDOW: usize, const PACKETS: usize>
                             PathId::INITIAL,
                             &mut self.rx[..len],
                         );
+                        if self.session.request().is_some_and(|r| r.datagram_size.is_some() && !r.reverse)
+                            && self.conn.datagram_recv_len().is_some()
+                        {
+                            self.session.on_datagrams(self.conn, now_us())?;
+                        }
                         progress = true;
                     }
                     Some(Ok((_, meta))) => {
@@ -205,6 +210,7 @@ impl<B: Board, const SLOTS: usize, const WINDOW: usize, const PACKETS: usize>
                         let notice = self.session.on_readable(self.conn, id, now_us())?;
                         self.notice(notice);
                     }
+                    Event::DatagramReceived => self.session.on_datagrams(self.conn, now_us())?,
                     Event::StreamReset { id, code } | Event::StopSending { id, code } => {
                         return Err(PerfError::Aborted { stream: id.0, code });
                     }
@@ -273,6 +279,7 @@ impl<B: Board, const SLOTS: usize, const WINDOW: usize, const PACKETS: usize>
             for t in [
                 self.conn.poll_timeout().map(|t| t.as_micros()),
                 self.session.send_deadline(),
+                self.session.drain_deadline(),
                 self.session.next_interval(self.interval_us),
                 Some(watchdog),
             ]
@@ -303,6 +310,13 @@ impl<B: Board, const SLOTS: usize, const WINDOW: usize, const PACKETS: usize>
 
     fn notice(&self, notice: Option<Notice>) {
         match notice {
+            Some(Notice::Started(r)) if r.datagram_size.is_some() => info!(
+                "{=str} | datagrams ({} B) | {} s | local {=str}",
+                if r.reverse { "reverse (server -> client)" } else { "forward (client -> server)" },
+                r.datagram_size.unwrap_or_default(),
+                r.seconds,
+                if r.reverse { "sender" } else { "receiver" }
+            ),
             Some(Notice::Started(r)) => info!(
                 "{=str} | {} stream(s) | {} s | local {=str}",
                 if r.reverse {
@@ -322,6 +336,9 @@ impl<B: Board, const SLOTS: usize, const WINDOW: usize, const PACKETS: usize>
 
     fn summary(&self, counts: &UdpCounts) {
         let stats = self.conn.stats();
+        if let Some((sent, received)) = self.session.datagram_counts() {
+            report::datagrams(sent, received, &stats);
+        }
         if let Some((result, window)) = self.session.result() {
             report::efficiency(
                 result.bytes(),

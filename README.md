@@ -102,18 +102,22 @@ Choose them from your bandwidth-delay product. Each stream moves at most `B` byt
 With `M` above 0 on both sides, a client can use several network paths at once ([RFC 10069]), say Wi-Fi and cellular, for failover or for their combined capacity:
 
 ```rust,no_run
-# use embedded_quic::*;
-# fn f(conn: &mut Connection<'static, 4, 2048, 48, 0, 1>, now: Instant) -> Result<(), Error> {
-// Your own name for the second pair of addresses. The first is `PathId::INITIAL`.
-const CELLULAR: PathId = PathId(1);
+use embedded_quic::{Connection, Error, Instant, PathId, PathStatus};
 
-if conn.can_open_path() {
-    let id = conn.open_path(now, CELLULAR)?;
-    // Optional: use it only while Wi-Fi does not respond.
-    conn.set_path_status(id, PathStatus::Backup)?;
+fn open_cellular_path(
+    conn: &mut Connection<'static, 4, 2048, 48, 0, 1>,
+    now: Instant,
+) -> Result<(), Error> {
+    // Your own name for the second pair of addresses. The first is `PathId::INITIAL`.
+    const CELLULAR: PathId = PathId(1);
+
+    if conn.can_open_path() {
+        let id = conn.open_path(now, CELLULAR)?;
+        // Optional: use it only while Wi-Fi does not respond.
+        conn.set_path_status(id, PathStatus::Backup)?;
+    }
+    Ok(())
 }
-# Ok(())
-# }
 ```
 
 - The same two calls carry every path. Send each datagram from the interface that belongs to the `PathId` that `poll_transmit` returns, and pass what arrives to `handle_datagram` with the `PathId` of its interface.

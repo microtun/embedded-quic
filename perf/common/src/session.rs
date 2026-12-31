@@ -6,6 +6,7 @@
 
 use embedded_quic::{CloseReason, Connection, Error as QuicError, StreamId};
 
+use crate::datagram;
 use crate::protocol::{
     ACK, CHUNK, CONTROL, MAX_CONTROL_LEN, MAX_STREAMS, Mismatch, Pattern, ProtocolError, READY,
     REPORT_HEADER_LEN, REQUEST_LEN, Report, Request,
@@ -181,6 +182,11 @@ pub struct Session<'t> {
     /// Busy CPU microseconds so far, where the platform measures it.
     busy: fn() -> Option<u64>,
     read_buf: [u8; CHUNK],
+    datagram_rx: datagram::Received,
+    datagram_end: Option<datagram::End>,
+    datagram_end_sent: bool,
+    datagram_go: bool,
+    datagram_drain: Option<u64>,
 }
 
 impl<'t> Session<'t> {
@@ -205,6 +211,11 @@ impl<'t> Session<'t> {
             max_parallel,
             busy,
             read_buf: [0; CHUNK],
+            datagram_rx: datagram::Received::default(),
+            datagram_end: None,
+            datagram_end_sent: false,
+            datagram_go: false,
+            datagram_drain: None,
         }
     }
 
@@ -224,6 +235,11 @@ impl<'t> Session<'t> {
         self.sender_result = None;
         self.receiver_result = None;
         self.window = None;
+        self.datagram_rx = datagram::Received::default();
+        self.datagram_end = None;
+        self.datagram_end_sent = false;
+        self.datagram_go = false;
+        self.datagram_drain = None;
     }
 
     pub fn request(&self) -> Option<Request> {
@@ -242,6 +258,18 @@ impl<'t> Session<'t> {
     /// When the sender stops offering data, while that is still ahead.
     pub fn send_deadline(&self) -> Option<u64> {
         self.deadline.filter(|_| self.sender_result.is_none())
+    }
+
+    pub fn drain_deadline(&self) -> Option<u64> {
+        self.datagram_drain
+    }
+
+    /// Offered and received datagrams, once both reports are known.
+    pub fn datagram_counts(&self) -> Option<(u64, u64)> {
+        let size = self.request?.datagram_size?;
+        let end = self.datagram_end?;
+        let received = self.receiver_result?.bytes() / datagram::payload_size(size) as u64;
+        Some((end.count, received))
     }
 
     /// The receiver's report, once exchanged.
@@ -293,7 +321,8 @@ impl<'t> Session<'t> {
             .request
             .ok_or(PerfError::Protocol("data before request"))?;
         // Client-initiated unidirectional streams, forward mode only.
-        if self.is_sender()
+        if request.datagram_size.is_some()
+            || self.is_sender()
             || !id.is_uni()
             || id.is_server_initiated()
             || id.index() >= u64::from(request.streams)
@@ -366,6 +395,12 @@ impl<'t> Session<'t> {
                     supported: self.max_parallel,
                 });
             }
+            if let Some(size) = request.datagram_size {
+                let max = c.datagram_max_size().ok_or(PerfError::Protocol("peer does not support QUIC datagrams"))?;
+                if usize::from(size) > max {
+                    return Err(PerfError::Protocol("datagram size exceeds negotiated maximum"));
+                }
+            }
             self.request = Some(request);
             self.control_len = 0;
             write_control(c, READY, false)?;
@@ -382,6 +417,37 @@ impl<'t> Session<'t> {
 
         // The sender waits for the report, the receiver for ACK. Both end with FIN.
         let request = self.request.ok_or(PerfError::Protocol("missing request"))?;
+        if let Some(size) = request.datagram_size {
+            if self.is_sender() && !self.datagram_go {
+                if self.control_fin || self.control_len > datagram::GO.len() {
+                    return Err(PerfError::Protocol("invalid datagram GO"));
+                }
+                if self.control_len == datagram::GO.len() {
+                    if &self.control_rx[..self.control_len] != datagram::GO {
+                        return Err(PerfError::Protocol("missing datagram GO"));
+                    }
+                    self.control_len = 0;
+                    self.datagram_go = true;
+                }
+                return Ok(notice);
+            }
+            if !self.is_sender() && self.datagram_end.is_none() {
+                if self.control_fin || self.control_len > datagram::END_LEN {
+                    return Err(PerfError::Protocol("invalid datagram end marker"));
+                }
+                if self.control_len == datagram::END_LEN {
+                    let end = datagram::End::decode(&self.control_rx[..self.control_len])
+                        .map_err(PerfError::Protocol)?;
+                    self.datagram_rx.validate(end).map_err(PerfError::Protocol)?;
+                    let bytes = end.bytes(size).map_err(PerfError::Protocol)?;
+                    self.sender_result = Some(Report::new(end.micros, &[bytes]));
+                    self.datagram_end = Some(end);
+                    self.datagram_drain = Some(now + datagram::DRAIN_US);
+                    self.control_len = 0;
+                }
+                return Ok(notice);
+            }
+        }
         let expected = if self.is_sender() {
             REPORT_HEADER_LEN + 8 * usize::from(request.streams)
         } else {
@@ -403,15 +469,24 @@ impl<'t> Session<'t> {
             let queued = self.sender_result.ok_or(PerfError::Protocol(
                 "receiver report arrived before sender FIN",
             ))?;
-            for (i, (&queued, &received)) in
-                queued.streams().iter().zip(report.streams()).enumerate()
-            {
-                if queued != received {
-                    return Err(PerfError::CountMismatch {
-                        stream: i as u8,
-                        queued,
-                        received,
-                    });
+            if let Some(size) = request.datagram_size {
+                if !self.datagram_end_sent {
+                    return Err(PerfError::Protocol("report before datagram end marker"));
+                }
+                let end = self.datagram_end.ok_or(PerfError::Protocol("missing datagram end"))?;
+                datagram::validate_report(end, size, report.micros, report.bytes())
+                    .map_err(PerfError::Protocol)?;
+            } else {
+                for (i, (&queued, &received)) in
+                    queued.streams().iter().zip(report.streams()).enumerate()
+                {
+                    if queued != received {
+                        return Err(PerfError::CountMismatch {
+                            stream: i as u8,
+                            queued,
+                            received,
+                        });
+                    }
                 }
             }
             self.receiver_result = Some(report);
@@ -425,6 +500,125 @@ impl<'t> Session<'t> {
         Ok(notice)
     }
 
+    /// Drain all whole messages. The firmware calls this after each UDP
+    /// packet during a receive test to avoid overflowing a small MCU queue.
+    pub fn on_datagrams<const S: usize, const B: usize, const P: usize, const D: usize>(
+        &mut self,
+        c: &mut Connection<'_, S, B, P, D>,
+        now: u64,
+    ) -> Result<(), PerfError> {
+        let size = self.request.and_then(|r| r.datagram_size)
+            .ok_or(PerfError::Protocol("unexpected datagram"))?;
+        if self.is_sender() {
+            return Err(PerfError::Protocol("datagram received by sender"));
+        }
+        while c.datagram_recv_len().is_some() {
+            let len = c.datagram_recv(&mut self.read_buf)?;
+            if self.receiver_result.is_some() {
+                continue;
+            }
+            let data = &self.read_buf[..len];
+            let sequence = datagram::decode_header(data, size).map_err(PerfError::Protocol)?;
+            let offset = datagram::offset(sequence, size).map_err(PerfError::Protocol)?;
+            self.pattern.check(0, offset, &data[datagram::HEADER_LEN..])?;
+            self.datagram_rx.record(sequence);
+            if let Some(end) = self.datagram_end {
+                self.datagram_rx.validate(end).map_err(PerfError::Protocol)?;
+            }
+            let payload = datagram::payload_size(size) as u64;
+            self.offsets[0] += payload;
+            self.meter.begin(now, c.stats().packets_lost, (self.busy)());
+            self.meter.bytes += payload;
+        }
+        Ok(())
+    }
+
+    fn produce_datagrams<const S: usize, const B: usize, const P: usize, const D: usize>(
+        &mut self,
+        c: &mut Connection<'_, S, B, P, D>,
+        now: u64,
+        request: Request,
+        size: u16,
+    ) -> Result<(bool, Option<Notice>), PerfError> {
+        let payload = datagram::payload_size(size);
+        if !self.is_sender() {
+            if let (Some(end), Some(drain)) = (self.datagram_end, self.datagram_drain) {
+                if self.datagram_rx.complete(end) || now >= drain {
+                    self.datagram_rx.validate(end).map_err(PerfError::Protocol)?;
+                    self.window = Some(self.meter.window(now, (self.busy)()));
+                    let report = Report::new(end.micros, &self.offsets[..1]);
+                    self.receiver_result = Some(report);
+                    self.datagram_drain = None;
+                    let (msg, len) = report.encode();
+                    write_control(c, &msg[..len], true)?;
+                    return Ok((true, Some(Notice::Received(report))));
+                }
+            }
+            return Ok((false, None));
+        }
+
+        if self.datagram_end_sent || !self.datagram_go {
+            return Ok((false, None));
+        }
+        let deadline = match self.deadline {
+            Some(deadline) => deadline,
+            None => {
+                self.meter.begin(now, c.stats().packets_lost, (self.busy)());
+                *self
+                    .deadline
+                    .insert(now + u64::from(request.seconds) * 1_000_000)
+            }
+        };
+        if now >= deadline {
+            if self.datagram_end.is_none() {
+                let count = self.offsets[0] / payload as u64;
+                if count == 0 {
+                    return Err(PerfError::Protocol("no application payload queued"));
+                }
+                let end = datagram::End {
+                    micros: self.meter.micros(now),
+                    count,
+                };
+                self.datagram_end = Some(end);
+                let queued = Report::new(end.micros, &self.offsets[..1]);
+                self.sender_result = Some(queued);
+                return Ok((true, Some(Notice::Queued(queued))));
+            }
+            let end = self.datagram_end.ok_or(PerfError::Protocol("missing datagram end"))?;
+            if c.stats().datagrams_sent == end.count {
+                write_control(c, &end.encode(), false)?;
+                self.datagram_end_sent = true;
+                return Ok((true, None));
+            }
+            return Ok((false, None));
+        }
+
+        let mut progress = false;
+        // Bound each round even if a custom build has a very large queue.
+        for _ in 0..16 {
+            if self.offsets[0] / payload as u64 - c.stats().datagrams_sent >= datagram::MAX_PENDING
+                || !c.datagram_send_ready(usize::from(size))
+            {
+                break;
+            }
+            let offset = self.offsets[0];
+            let sequence = offset / payload as u64;
+            let buf = &mut self.read_buf[..usize::from(size)];
+            buf[..datagram::HEADER_LEN].copy_from_slice(&sequence.to_be_bytes());
+            buf[datagram::HEADER_LEN..].copy_from_slice(self.pattern.slice(0, offset, payload));
+            match c.datagram_send(buf) {
+                Ok(()) => {
+                    self.offsets[0] += payload as u64;
+                    self.meter.bytes += payload as u64;
+                    progress = true;
+                }
+                Err(QuicError::WouldBlock) => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok((progress, None))
+    }
+
     /// As sender, offers data on every stream without waiting for capacity,
     /// and finishes the streams at the deadline. Returns whether anything was
     /// written.
@@ -433,10 +627,16 @@ impl<'t> Session<'t> {
         c: &mut Connection<'_, S, B, P, D>,
         now: u64,
     ) -> Result<(bool, Option<Notice>), PerfError> {
-        if self.phase != Phase::Transferring || !self.is_sender() || self.sender_result.is_some() {
+        if self.phase != Phase::Transferring {
             return Ok((false, None));
         }
         let request = self.request.ok_or(PerfError::Protocol("missing request"))?;
+        if let Some(size) = request.datagram_size {
+            return self.produce_datagrams(c, now, request, size);
+        }
+        if !self.is_sender() || self.sender_result.is_some() {
+            return Ok((false, None));
+        }
         let count = usize::from(request.streams);
         let deadline = match self.deadline {
             Some(deadline) => deadline,
