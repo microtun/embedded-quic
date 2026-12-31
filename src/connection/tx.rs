@@ -2,8 +2,15 @@
 
 use super::*;
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
-    Connection<'a, S, B, P, D, M>
+impl<
+    'a,
+    const S: usize,
+    const B: usize,
+    const P: usize,
+    const D: usize,
+    const M: usize,
+    const H: usize,
+> Connection<'a, S, B, P, D, M, H>
 {
     pub(super) fn tx_ready(&self, sp: PacketSpace) -> bool {
         match sp {
@@ -24,7 +31,10 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
         if sp != Application {
             return self.crypto_send.has_pending(sp);
         }
-        if self.path.response.is_some() || self.path.migration_ping || self.timers.ack_nudge_pending
+        if self.path.response.is_some()
+            || self.path.migration_ping
+            || self.timers.ack_nudge_pending
+            || self.report_pending(self.path.active)
         {
             return true;
         }
@@ -36,6 +46,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
             || self.timers.keepalive_pending
             || self.cid_frames_pending()
             || self.path_frames_pending()
+            || self.nat.frames_pending()
             || self.flow.update_pending
             || self.stream_limits.update_pending.iter().any(|&p| p)
             || self.datagram_send_pending()
@@ -113,7 +124,11 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
     /// [`open_path`](Self::open_path), and whose peer never changes address,
     /// only returns [`PathId::INITIAL`].
     pub fn poll_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<(PathId, usize)> {
-        if let Some(probe) = self.poll_probes(now, out) {
+        self.service_punches();
+        if let Some(probe) = self
+            .poll_probes(now, out)
+            .or_else(|| self.poll_punch(now, out))
+        {
             return Some(probe);
         }
         if self.mp.enabled {
@@ -665,6 +680,9 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
         if self.path.migration_ping && w.varint(frame::ty::PING).is_ok() {
             self.path.migration_ping = false;
         }
+        if let Some(row) = self.write_report(w, self.path.active) {
+            self.track_report(row, rec);
+        }
         if self.mp.shared {
             self.write_shared_frames(w, rec);
         }
@@ -735,6 +753,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
     /// Frames that can be sent on any path.
     fn write_shared_frames(&mut self, w: &mut Writer, rec: &mut SentPacket) {
         self.write_path_frames(w, rec);
+        self.write_nat_frames(w, rec);
         self.write_cid_frames(w, rec);
         if self.flow.update_pending && w.remaining() >= frame::ONE_VARINT_FRAME_LEN {
             let _ = w.varint(frame::ty::MAX_DATA);

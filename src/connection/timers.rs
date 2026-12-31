@@ -37,8 +37,15 @@ impl Timers {
     }
 }
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
-    Connection<'a, S, B, P, D, M>
+impl<
+    'a,
+    const S: usize,
+    const B: usize,
+    const P: usize,
+    const D: usize,
+    const M: usize,
+    const H: usize,
+> Connection<'a, S, B, P, D, M, H>
 {
     pub(super) fn pto_duration(&self) -> u64 {
         self.recovery
@@ -153,6 +160,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
         take(self.timers.idle_deadline);
         take(self.path.candidate.as_ref().map(CandidatePath::timer));
         take(self.path_timers());
+        take(self.nat.timer());
         if self.state == State::Handshake {
             take(self.handshake.deadline);
         }
@@ -200,6 +208,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
             _ => {}
         }
         self.for_each_used_path(|c| c.handle_path_timeout(now));
+        self.handle_punch_timeout(now);
         if self.timers.idle_deadline.is_some_and(|d| now >= d)
             || (self.state == State::Handshake && self.handshake.deadline.is_some_and(|d| now >= d))
         {

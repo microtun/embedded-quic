@@ -3,8 +3,15 @@
 use super::*;
 use defmt_or_log::{debug, trace};
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
-    Connection<'a, S, B, P, D, M>
+impl<
+    'a,
+    const S: usize,
+    const B: usize,
+    const P: usize,
+    const D: usize,
+    const M: usize,
+    const H: usize,
+> Connection<'a, S, B, P, D, M, H>
 {
     /// Process a UDP datagram received on network path `path`. The buffer is
     /// decrypted in place.
@@ -14,20 +21,54 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
     /// attempt. The one the connection starts on is [`PathId::INITIAL`]; with
     /// a single path, always pass that. Datagrams from a path the connection
     /// does not use are dropped, except that a server can learn a new client
-    /// path from authenticated 1-RTT packets.
+    /// path from authenticated 1-RTT packets, and that during NAT traversal
+    /// attempts probes are accepted from anywhere (see [`punch`](Self::punch)).
     pub fn handle_datagram(&mut self, now: Instant, path: PathId, buf: &mut [u8]) {
         self.process_datagram(now, path, buf);
+    }
+
+    /// [`handle_datagram`](Self::handle_datagram) for a datagram that came from
+    /// the address `remote`. If the peer asked for it and
+    /// [`Config::address_discovery`] allows, the peer is told that address, on
+    /// the path concerned and again if it changes.
+    pub fn handle_datagram_from(
+        &mut self,
+        now: Instant,
+        path: PathId,
+        remote: SocketAddr,
+        buf: &mut [u8],
+    ) {
+        self.process_datagram_from(now, path, Some(remote), buf);
+    }
+
+    pub(crate) fn process_datagram_from(
+        &mut self,
+        now: Instant,
+        path: PathId,
+        remote: Option<SocketAddr>,
+        buf: &mut [u8],
+    ) -> bool {
+        if self.cfg.is_some_and(|cfg| cfg.address_discovery.provides()) {
+            self.observe.rx_remote = remote.map(canonical);
+        }
+        let processed = self.process_datagram(now, path, buf);
+        self.observe.rx_remote = None;
+        processed
     }
 
     // Return true for a processed packet (including an authenticated fatal
     // error or a recognized reset). Routing may try other reset tokens only
     // when ordinary packet processing did not succeed.
     pub(crate) fn process_datagram(&mut self, now: Instant, path: PathId, buf: &mut [u8]) -> bool {
-        let slot = self.route(buf);
-        let processed = self.with_slot(slot, |c| {
-            c.mp.rx_slot = slot as u8;
-            c.handle_datagram_on_slot(now, path, buf)
-        });
+        let processed = if let Some(attempt) = self.attempt_of_datagram(buf) {
+            self.on_punch_datagram(now, path, attempt, buf)
+        } else {
+            let slot = self.route(buf);
+            self.with_slot(slot, |c| {
+                c.mp.rx_slot = slot as u8;
+                c.handle_datagram_on_slot(now, path, buf)
+            })
+        };
         self.path.rx_path = self.path.active;
         self.mp.rx_slot = 0;
         self.service_paths(now);
@@ -73,12 +114,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
         if matches!(self.state, State::Idle | State::Closed | State::Draining) {
             return false;
         }
-        if buf.len() as u64
-            > self
-                .cfg()
-                .max_udp_payload_size
-                .clamp(MIN_INITIAL_SIZE as u64, MAX_UDP_PAYLOAD_SIZE)
-        {
+        if buf.len() as u64 > self.max_rx_datagram() {
             self.note_drop(DropReason::TooLarge);
             return false;
         }
@@ -175,6 +211,13 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
         any_ok || self.try_stateless_reset(now, self.path.rx_path, buf)
     }
 
+    /// Largest datagram we accept.
+    pub(super) fn max_rx_datagram(&self) -> u64 {
+        self.cfg()
+            .max_udp_payload_size
+            .clamp(MIN_INITIAL_SIZE as u64, MAX_UDP_PAYLOAD_SIZE)
+    }
+
     pub(super) fn note_drop(&mut self, reason: DropReason) {
         self.stats.dropped.record(reason);
         trace!("embedded-quic: dropped packet: {:?}", reason);
@@ -185,11 +228,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
         if matches!(self.state, State::Idle | State::Closed | State::Draining)
             || buf.len() < MIN_STATELESS_RESET_LEN
             || buf[0] & 0xc0 != 0x40
-            || buf.len() as u64
-                > self
-                    .cfg()
-                    .max_udp_payload_size
-                    .clamp(MIN_INITIAL_SIZE as u64, MAX_UDP_PAYLOAD_SIZE)
+            || buf.len() as u64 > self.max_rx_datagram()
         {
             return false;
         }
@@ -433,7 +472,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
         if reserved != 0 {
             return Err(TransportError::proto("reserved header bits set").into());
         }
-        if self.spaces[sp.index()].rx.contains(pn) || pn < self.spaces[sp.index()].rx_floor {
+        if self.spaces[sp.index()].is_duplicate(pn) {
             // Authenticated duplicate (or too old to tell).
             self.note_drop(DropReason::Duplicate);
             return Ok(());
@@ -468,7 +507,34 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
             return Ok(());
         }
 
+        let largest_rx = self.spaces[sp.index()].largest_rx;
+        self.note_remote(largest_rx.is_none_or(|l| pn > l));
+        // The peer is about to forget an abandoned path (RFC 10069 §3.4.3).
         let abandoned = self.mp.current().stage == Stage::Abandoned;
+        self.record_packet(now, sp, pn, ack_eliciting, abandoned);
+        if sp == Application {
+            self.on_sign_of_life(now);
+        }
+        // Idle timer restarts on any successfully processed packet.
+        self.timers.ack_eliciting_since_rx = false;
+        self.reset_idle(now);
+        if !self.is_client && sp == Handshake {
+            self.handshake.address_validated = true;
+            self.discard_space(Initial);
+        }
+        Ok(())
+    }
+
+    /// Note a processed packet for duplicate detection, and plan its ACK. If
+    /// `hurry` is set, an ack-eliciting packet is acknowledged at once.
+    pub(super) fn record_packet(
+        &mut self,
+        now: Instant,
+        sp: PacketSpace,
+        pn: u64,
+        ack_eliciting: bool,
+        hurry: bool,
+    ) {
         let space = &mut self.spaces[sp.index()];
         let in_order = space.largest_rx.is_none_or(|l| pn == l + 1);
         if let Some(f) = space.rx.insert_evict_low(pn, pn + 1) {
@@ -486,25 +552,13 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
             } else if space.ack_deadline.is_none() {
                 space.ack_deadline = Some(now.add_us(MAX_ACK_DELAY_US));
             }
-            // The peer is about to forget an abandoned path (RFC 10069 §3.4.3).
-            space.ack_now |= abandoned;
+            space.ack_now |= hurry;
         }
-        if sp == Application {
-            self.on_sign_of_life(now);
-        }
-        // Idle timer restarts on any successfully processed packet.
-        self.timers.ack_eliciting_since_rx = false;
-        self.reset_idle(now);
-        if !self.is_client && sp == Handshake {
-            self.handshake.address_validated = true;
-            self.discard_space(Initial);
-        }
-        Ok(())
     }
 
     /// Remove header protection and decrypt in place. Returns the unprotected
     /// first byte, the packet number and the header length.
-    fn unprotect(
+    pub(super) fn unprotect(
         &mut self,
         now: Instant,
         sp: PacketSpace,
@@ -694,6 +748,12 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
             | Frame::MaxPathId(_)
             | Frame::PathsBlocked(_)
             | Frame::PathCidsBlocked { .. } => self.on_multipath_frame(now, f)?,
+            Frame::ObservedAddress { seq, address } => self.on_observed_address(seq, address)?,
+            Frame::AlternativeAddress { .. }
+            | Frame::PunchGrant { .. }
+            | Frame::MaxPunchGrants(_)
+            | Frame::PunchRequest(_)
+            | Frame::PunchDone { .. } => self.on_nat_frame(now, f)?,
             Frame::PathChallenge(d) => {
                 if self.rx_on_active_path() && self.mp.current().stage != Stage::Abandoned {
                     self.path.response = Some(d);

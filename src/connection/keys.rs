@@ -2,8 +2,15 @@
 
 use super::*;
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
-    Connection<'a, S, B, P, D, M>
+impl<
+    'a,
+    const S: usize,
+    const B: usize,
+    const P: usize,
+    const D: usize,
+    const M: usize,
+    const H: usize,
+> Connection<'a, S, B, P, D, M, H>
 {
     pub(super) fn open_1rtt(
         &mut self,
@@ -80,10 +87,12 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
             }
             a.rotate_tx();
             self.mp.on_rotate_tx();
+            self.nat.on_rotate_tx();
             a.rx_update_unacked = true;
         }
         a.rotate_rx(now, pn, keep);
         self.mp.on_rotate_rx();
+        self.nat.on_rotate_rx();
         self.stats.key_updates += 1;
         Ok(())
     }
@@ -100,6 +109,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
         {
             a.rotate_tx();
             self.mp.on_rotate_tx();
+            self.nat.on_rotate_tx();
         }
     }
 
@@ -126,6 +136,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
         }
         a.rotate_tx();
         self.mp.on_rotate_tx();
+        self.nat.on_rotate_tx();
         Ok(())
     }
 }

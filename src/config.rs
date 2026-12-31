@@ -23,6 +23,51 @@ pub enum PeerAuth<'a> {
     Pinned(&'a [[u8; 32]]),
 }
 
+/// Whether endpoints tell each other the address they see the other at
+/// (draft-ietf-quic-address-discovery-01).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum AddressDiscovery {
+    /// Neither. The peer is not told that we know the extension.
+    #[default]
+    Disabled,
+    /// Tell the peer its address if it wants to know.
+    Provide,
+    /// Ask the peer for ours.
+    Receive,
+    /// Do both.
+    Both,
+}
+
+impl AddressDiscovery {
+    /// Value of the address_discovery transport parameter.
+    pub(crate) const fn wire(self) -> Option<u64> {
+        match self {
+            Self::Disabled => None,
+            Self::Provide => Some(0),
+            Self::Receive => Some(1),
+            Self::Both => Some(2),
+        }
+    }
+
+    pub(crate) const fn from_wire(v: u64) -> Option<Self> {
+        match v {
+            0 => Some(Self::Provide),
+            1 => Some(Self::Receive),
+            2 => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn provides(self) -> bool {
+        matches!(self, Self::Provide | Self::Both)
+    }
+
+    pub(crate) const fn receives(self) -> bool {
+        matches!(self, Self::Receive | Self::Both)
+    }
+}
+
 /// Connection configuration. Usually lives in a `static`.
 pub struct Config<'a> {
     /// Client: QUIC version of the first flight (v1 by default). Must be one of
@@ -80,6 +125,25 @@ pub struct Config<'a> {
     /// regrowth needs stream buffers and sent-packet slots sized to the
     /// bandwidth-delay product (see the README's Sizing section).
     pub congestion_control: CongestionControl,
+    /// Exchange of observed addresses, for learning one's address outside a
+    /// NAT. Disabled by default.
+    ///
+    /// * To provide them, this crate must know the peer's address: use
+    ///   [`Connection::handle_datagram_from`](crate::Connection::handle_datagram_from)
+    ///   or [`Endpoint::observe_addresses`](crate::Endpoint::observe_addresses).
+    ///   Do not offer this behind a proxy or load balancer that hides it.
+    /// * Received ones are reported by
+    ///   [`Event::ObservedAddress`](crate::Event::ObservedAddress). A peer can
+    ///   lie: compare the answers of several unless you trust it.
+    pub address_discovery: AddressDiscovery,
+    /// NAT traversal attempts allowed over the life of a connection (32 by
+    /// default; 0 turns the extension off). Has no effect if the connection's
+    /// `H` is 0.
+    ///
+    /// For a server this bounds what a client can make it send to addresses
+    /// of the client's choosing: at most three datagrams of 1200 bytes for each
+    /// attempt that the application accepts.
+    pub max_punch_attempts: u64,
 }
 
 impl<'a> Config<'a> {
@@ -103,6 +167,8 @@ impl<'a> Config<'a> {
             max_udp_payload_size: 1472,
             allow_active_migration: true,
             congestion_control: CongestionControl::NewReno,
+            address_discovery: AddressDiscovery::Disabled,
+            max_punch_attempts: 32,
         }
     }
 }

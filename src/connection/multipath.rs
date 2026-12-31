@@ -199,7 +199,8 @@ struct PathView<'b> {
     pacing_at: Option<Instant>,
     pacing_credit: u8,
     pto_anchor: Instant,
-    /// A PATH_RESPONSE or PING that only this path can carry is waiting.
+    /// A frame that only this path can carry is waiting: a PATH_RESPONSE,
+    /// PING or OBSERVED_ADDRESS.
     path_frame_pending: bool,
 }
 
@@ -357,8 +358,15 @@ pub struct PathStats {
     pub bytes_in_flight: u64,
 }
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
-    Connection<'a, S, B, P, D, M>
+impl<
+    'a,
+    const S: usize,
+    const B: usize,
+    const P: usize,
+    const D: usize,
+    const M: usize,
+    const H: usize,
+> Connection<'a, S, B, P, D, M, H>
 {
     // ---------------------------------------------------------------------
     // Slots
@@ -436,6 +444,9 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
 
     /// The ID of the current path, an input to its packets' nonces.
     pub(super) fn path_id(&self) -> u32 {
+        if self.nat.in_space {
+            return nat::PUNCH_PATH_ID;
+        }
         self.mp.current().id
     }
 
@@ -457,7 +468,8 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
                 pto_anchor: self.recovery.pto_anchor,
                 path_frame_pending: self.path.response.is_some()
                     || self.path.migration_ping
-                    || self.timers.ack_nudge_pending,
+                    || self.timers.ack_nudge_pending
+                    || self.report_pending(self.path.active),
             },
             Some(i) => {
                 let s = &self.mp.stored[i];
@@ -477,7 +489,8 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
                     pto_anchor: s.pto_anchor,
                     path_frame_pending: s.response.is_some()
                         || s.migration_ping
-                        || s.ack_nudge_pending,
+                        || s.ack_nudge_pending
+                        || self.report_pending(s.active),
                 }
             }
         }
@@ -537,6 +550,11 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
 
     /// Whether datagrams of this connection may use network path `path`.
     pub(crate) fn uses_network_path(&self, path: PathId) -> bool {
+        self.is_transport_path(path) || self.nat.uses(path)
+    }
+
+    /// The same, but leaving aside NAT traversal attempts.
+    pub(super) fn is_transport_path(&self, path: PathId) -> bool {
         (0..=M).any(|s| {
             let v = self.view(s);
             self.mp.meta(s).bound && v.active == path || v.candidate.is_some_and(|c| c.id == path)
@@ -1015,6 +1033,9 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
         id: u64,
         ack: &AckFrame,
     ) -> Result<(), TransportError> {
+        if self.is_punch_path_id(id) {
+            return self.on_punch_ack(ack);
+        }
         match self.live_slot_of(id)? {
             Some(slot) => self.with_slot(slot, |c| c.on_ack(now, Application, ack)),
             None => Ok(()),
@@ -1216,16 +1237,15 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
     pub(super) fn orphan_ack_due(&self) -> bool {
         self.mp.enabled
             && self.mp.shared
-            && (0..=M).any(|s| {
-                let space = self.view(s).space;
-                self.is_ack_orphan(s) && space.ack_unsent && space.ack_now
-            })
+            && (self.nat.ack_due()
+                || (0..=M).any(|s| self.is_ack_orphan(s) && self.view(s).space.ack_due()))
     }
 
     pub(super) fn write_orphan_acks(&mut self, now: Instant, w: &mut Writer) {
         if !self.mp.enabled || !self.mp.shared {
             return;
         }
+        self.write_punch_ack(now, w);
         for slot in 0..=M {
             if !self.is_ack_orphan(slot) {
                 continue;

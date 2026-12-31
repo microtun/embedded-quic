@@ -13,8 +13,9 @@ pub struct Slot<
     const P: usize = 48,
     const D: usize = 0,
     const M: usize = 0,
+    const H: usize = 0,
 > {
-    pub conn: Connection<'a, S, B, P, D, M>,
+    pub conn: Connection<'a, S, B, P, D, M, H>,
     /// Address of the connection's active network path.
     pub peer: Option<A>,
     pub(super) generation: u64,
@@ -25,11 +26,21 @@ pub struct Slot<
     /// Each additional multipath path can have an address of its own, and
     /// another that it may move to.
     path_peers: [[Option<(PathId, A)>; 2]; M],
+    /// Addresses that a NAT traversal attempt probes, or is probed from.
+    punch_peers: [[Option<(PathId, A)>; 2]; H],
     next_path: u64,
 }
 
-impl<'a, A, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
-    Slot<'a, A, S, B, P, D, M>
+impl<
+    'a,
+    A,
+    const S: usize,
+    const B: usize,
+    const P: usize,
+    const D: usize,
+    const M: usize,
+    const H: usize,
+> Slot<'a, A, S, B, P, D, M, H>
 {
     pub const EMPTY: Self = Self {
         conn: Connection::new(),
@@ -38,6 +49,7 @@ impl<'a, A, const S: usize, const B: usize, const P: usize, const D: usize, cons
         peer_path: PathId::INITIAL,
         candidate_peer: None,
         path_peers: [const { [None, None] }; M],
+        punch_peers: [const { [None, None] }; H],
         next_path: 1,
     };
 }
@@ -50,7 +62,8 @@ impl<
     const P: usize,
     const D: usize,
     const M: usize,
-> Slot<'a, A, S, B, P, D, M>
+    const H: usize,
+> Slot<'a, A, S, B, P, D, M, H>
 {
     /// Take the slot for a new connection from `peer`.
     pub(super) fn start(&mut self, peer: A, generation: u64) {
@@ -59,11 +72,12 @@ impl<
         self.peer_path = PathId::INITIAL;
         self.candidate_peer = None;
         self.path_peers = [const { [None, None] }; M];
+        self.punch_peers = [const { [None, None] }; H];
         self.next_path = 1;
     }
 
     fn others(&self) -> impl Iterator<Item = (PathId, A)> + '_ {
-        let paths = self.path_peers.iter().flatten();
+        let paths = self.path_peers.iter().chain(&self.punch_peers).flatten();
         core::iter::once(&self.candidate_peer)
             .chain(paths)
             .flatten()
@@ -71,7 +85,8 @@ impl<
     }
 
     fn others_mut(&mut self) -> impl Iterator<Item = &mut Option<(PathId, A)>> {
-        core::iter::once(&mut self.candidate_peer).chain(self.path_peers.iter_mut().flatten())
+        let paths = self.path_peers.iter_mut().chain(&mut self.punch_peers);
+        core::iter::once(&mut self.candidate_peer).chain(paths.flatten())
     }
 
     /// The network path that `peer` belongs to.
@@ -128,9 +143,11 @@ impl<
             conn,
             candidate_peer,
             path_peers,
+            punch_peers,
             ..
         } = self;
-        for p in core::iter::once(candidate_peer).chain(path_peers.iter_mut().flatten()) {
+        let paths = path_peers.iter_mut().chain(punch_peers).flatten();
+        for p in core::iter::once(candidate_peer).chain(paths) {
             if p.is_some_and(|(id, _)| !conn.uses_network_path(id)) {
                 *p = None;
             }
@@ -148,13 +165,14 @@ pub trait SlotStore<
     const P: usize = 48,
     const D: usize = 0,
     const M: usize = 0,
+    const H: usize = 0,
 >
 {
     /// Number of slot indices (occupied or not).
     fn len(&self) -> usize;
     /// The connection at `i`, if that slot is in use.
-    fn get(&mut self, i: usize) -> Option<&mut Slot<'a, A, S, B, P, D, M>>;
-    fn get_ref(&self, i: usize) -> Option<&Slot<'a, A, S, B, P, D, M>>;
+    fn get(&mut self, i: usize) -> Option<&mut Slot<'a, A, S, B, P, D, M, H>>;
+    fn get_ref(&self, i: usize) -> Option<&Slot<'a, A, S, B, P, D, M, H>>;
     /// Reserve an unused slot, returning its index.
     fn insert(&mut self) -> Option<usize>;
     /// Release a slot.
@@ -174,8 +192,9 @@ pub struct ArrayStore<
     const P: usize = 48,
     const D: usize = 0,
     const M: usize = 0,
+    const H: usize = 0,
 > {
-    slots: [Slot<'a, A, S, B, P, D, M>; N],
+    slots: [Slot<'a, A, S, B, P, D, M, H>; N],
     used: [bool; N],
 }
 
@@ -188,7 +207,8 @@ impl<
     const P: usize,
     const D: usize,
     const M: usize,
-> ArrayStore<'a, A, N, S, B, P, D, M>
+    const H: usize,
+> ArrayStore<'a, A, N, S, B, P, D, M, H>
 {
     pub const fn new() -> Self {
         Self {
@@ -207,7 +227,8 @@ impl<
     const P: usize,
     const D: usize,
     const M: usize,
-> Default for ArrayStore<'a, A, N, S, B, P, D, M>
+    const H: usize,
+> Default for ArrayStore<'a, A, N, S, B, P, D, M, H>
 {
     fn default() -> Self {
         Self::new()
@@ -223,19 +244,20 @@ impl<
     const P: usize,
     const D: usize,
     const M: usize,
-> SlotStore<'a, A, S, B, P, D, M> for ArrayStore<'a, A, N, S, B, P, D, M>
+    const H: usize,
+> SlotStore<'a, A, S, B, P, D, M, H> for ArrayStore<'a, A, N, S, B, P, D, M, H>
 {
     fn len(&self) -> usize {
         N
     }
-    fn get(&mut self, i: usize) -> Option<&mut Slot<'a, A, S, B, P, D, M>> {
+    fn get(&mut self, i: usize) -> Option<&mut Slot<'a, A, S, B, P, D, M, H>> {
         if *self.used.get(i)? {
             Some(&mut self.slots[i])
         } else {
             None
         }
     }
-    fn get_ref(&self, i: usize) -> Option<&Slot<'a, A, S, B, P, D, M>> {
+    fn get_ref(&self, i: usize) -> Option<&Slot<'a, A, S, B, P, D, M, H>> {
         if *self.used.get(i)? {
             Some(&self.slots[i])
         } else {
@@ -270,16 +292,25 @@ pub struct HeapStore<
     const P: usize = 48,
     const D: usize = 0,
     const M: usize = 0,
+    const H: usize = 0,
 > {
     // A one-element boxed slice per slot: unlike `Box::new`, it can be
     // allocated fallibly on stable Rust without `unsafe`.
-    slots: alloc::vec::Vec<Option<alloc::boxed::Box<[Slot<'a, A, S, B, P, D, M>]>>>,
+    slots: alloc::vec::Vec<Option<alloc::boxed::Box<[Slot<'a, A, S, B, P, D, M, H>]>>>,
     max: usize,
 }
 
 #[cfg(feature = "alloc")]
-impl<'a, A, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
-    HeapStore<'a, A, S, B, P, D, M>
+impl<
+    'a,
+    A,
+    const S: usize,
+    const B: usize,
+    const P: usize,
+    const D: usize,
+    const M: usize,
+    const H: usize,
+> HeapStore<'a, A, S, B, P, D, M, H>
 {
     pub const fn new(max: usize) -> Self {
         Self {
@@ -288,7 +319,7 @@ impl<'a, A, const S: usize, const B: usize, const P: usize, const D: usize, cons
         }
     }
 
-    fn try_alloc_slot() -> Option<alloc::boxed::Box<[Slot<'a, A, S, B, P, D, M>]>> {
+    fn try_alloc_slot() -> Option<alloc::boxed::Box<[Slot<'a, A, S, B, P, D, M, H>]>> {
         let mut v = alloc::vec::Vec::new();
         v.try_reserve_exact(1).ok()?;
         v.push(Slot::EMPTY);
@@ -298,16 +329,24 @@ impl<'a, A, const S: usize, const B: usize, const P: usize, const D: usize, cons
 }
 
 #[cfg(feature = "alloc")]
-impl<'a, A, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
-    SlotStore<'a, A, S, B, P, D, M> for HeapStore<'a, A, S, B, P, D, M>
+impl<
+    'a,
+    A,
+    const S: usize,
+    const B: usize,
+    const P: usize,
+    const D: usize,
+    const M: usize,
+    const H: usize,
+> SlotStore<'a, A, S, B, P, D, M, H> for HeapStore<'a, A, S, B, P, D, M, H>
 {
     fn len(&self) -> usize {
         self.slots.len()
     }
-    fn get(&mut self, i: usize) -> Option<&mut Slot<'a, A, S, B, P, D, M>> {
+    fn get(&mut self, i: usize) -> Option<&mut Slot<'a, A, S, B, P, D, M, H>> {
         self.slots.get_mut(i)?.as_deref_mut()?.first_mut()
     }
-    fn get_ref(&self, i: usize) -> Option<&Slot<'a, A, S, B, P, D, M>> {
+    fn get_ref(&self, i: usize) -> Option<&Slot<'a, A, S, B, P, D, M, H>> {
         self.slots.get(i)?.as_deref()?.first()
     }
     fn insert(&mut self) -> Option<usize> {

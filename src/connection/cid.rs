@@ -31,8 +31,15 @@ impl PeerCids {
     };
 }
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
-    Connection<'a, S, B, P, D, M>
+impl<
+    'a,
+    const S: usize,
+    const B: usize,
+    const P: usize,
+    const D: usize,
+    const M: usize,
+    const H: usize,
+> Connection<'a, S, B, P, D, M, H>
 {
     /// NEW_CONNECTION_ID (RFC 9000 §5.1.1, §19.15). We advertise
     /// active_connection_id_limit = 2, so we hold the active CID plus at most

@@ -83,7 +83,7 @@ To see both sides working over real UDP, run `cargo run --example echo`.
 
 ## Sizing
 
-All memory is set by the const generics on `Connection<'a, S, B, P, D, M>`:
+All memory is set by the const generics on `Connection<'a, S, B, P, D, M, H>`:
 
 | | Meaning | Default |
 |-----|---------------------------------------------------|------|
@@ -92,6 +92,7 @@ All memory is set by the const generics on `Connection<'a, S, B, P, D, M>`:
 | `P` | Sent-packet slots, 16 of them reserved for probes | 48 |
 | `D` | Datagram queue each way, in bytes (0 disables datagrams) | 0 |
 | `M` | Paths besides the initial one (0–7; 0 disables [multipath](#multiple-paths)) | 0 |
+| `H` | [NAT traversal](#nat-traversal) attempts at once, and addresses a server can advertise (0–16; 0 disables both) | 0 |
 
 Without `alloc`, all of this memory is inline in the `Connection` value. With `alloc`, the buffers sized by `B`, `P` and `D` are allocated on the heap when `connect` or `accept` first starts the connection, and reused if it starts again; if that allocation fails, they return `Error::WouldBlock`. The handshake's CRYPTO buffers (about 11 KB with the default algorithms) are allocated the same way and freed once the handshake is confirmed. The `Connection` value is then a few kilobytes plus about 320 bytes per stream slot, whatever `B`, `P` and `D` are, so `new_boxed` never builds a large value on the stack.
 
@@ -126,7 +127,66 @@ fn open_cellular_path(
 
 Every path has its own congestion window and packet numbers. Data goes to the available path with the lowest RTT that has room in its window, and spills over to the next. After two probe timeouts in a row, a path's data moves to the others until it responds again. The windows are not coupled, so two paths through one bottleneck take two flows' share of it.
 
-An additional path costs about 1.8 KB with the default `P`, plus 8 bytes for each further `P`. The `P` slots are shared by all paths. A stream reassembles at most 8 gaps, and drops packets that would add another. If the paths' delays differ a lot, a second path may therefore add little throughput; marking it `Backup` avoids that.
+An additional path costs about 1.9 KB with the default `P`, plus 8 bytes for each further `P`. The `P` slots are shared by all paths. A stream reassembles at most 8 gaps, and drops packets that would add another. If the paths' delays differ a lot, a second path may therefore add little throughput; marking it `Backup` avoids that.
+
+## NAT traversal
+
+Two devices behind NATs can start out over a relay and then move to a direct path. This takes two extensions, both Internet-Drafts that may still change:
+
+- **Address discovery** ([draft-ietf-quic-address-discovery]) tells an endpoint its address outside the NAT. Set `cfg.address_discovery` on both sides, and have the side that provides addresses call `handle_datagram_from` (or `Endpoint::observe_addresses`). The other gets `Event::ObservedAddress`.
+- **NAT traversal** ([draft-seemann-quic-nat-traversal]) opens the direct path. It needs `H` above 0 on both sides. The server advertises its addresses, and the client picks pairs of addresses for both to probe at the same time.
+
+The relay is yours to provide: anything that forwards UDP payloads will do. An address learned from another server is only good for the socket it was learned on, so use the same socket for the direct path.
+
+```rust,no_run
+use embedded_quic::{Connection, Error, Event, Instant, PathId, PunchStatus};
+use std::net::SocketAddr;
+
+type Conn = Connection<'static, 4, 2048, 48, 0, 0, 2>;
+// Your own name for the direct path. The relay is `PathId::INITIAL`.
+const DIRECT: PathId = PathId(1);
+
+/// `local` is our address outside the NAT.
+fn client(conn: &mut Conn, now: Instant, event: Event, local: SocketAddr) -> Result<(), Error> {
+    match event {
+        // Either may come first.
+        Event::ServerAddresses | Event::PunchAvailable
+            if conn.active_path() != DIRECT && conn.available_punches() > 0 =>
+        {
+            let server = conn.server_addresses().find(|s| s.address.is_ipv4() == local.is_ipv4());
+            if let Some(server) = server {
+                // From now on, send what `poll_transmit` returns for `DIRECT`
+                // to `server.address`.
+                conn.punch(now, DIRECT, local, &server)?;
+            }
+        }
+        Event::PunchDone { status: PunchStatus::Succeeded, .. } => conn.migrate(now, DIRECT)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn server(conn: &mut Conn, now: Instant, event: Event) -> Result<(), Error> {
+    // Beforehand: `conn.advertise_addresses(&[...], &[])`.
+    if let Event::PunchRequested { id, client, .. } = event {
+        // The client chose this address. Do not let it reach into your network.
+        if client.port() >= 1024 {
+            // From now on, send what `poll_transmit` returns for `DIRECT` to `client`.
+            conn.accept_punch(now, id, DIRECT)?;
+        } else {
+            conn.reject_punch(id)?;
+        }
+    }
+    Ok(())
+}
+```
+
+- While an attempt runs, datagrams can arrive from addresses you have not seen. Give each its own `PathId` and pass them on; an `Endpoint` does so by itself.
+- With multipath, use `open_path` instead of `migrate` to keep the relay as a fallback.
+- `Config::allow_active_migration` must stay on at the server.
+- `Config::max_punch_attempts` bounds how often a client can make the server send to an address of the client's choosing. Each attempt takes at most three datagrams if nobody answers.
+
+One attempt costs about 460 bytes.
 
 ## Performance
 
@@ -207,6 +267,8 @@ Enable any combination, as long as there is at least one key exchange, one signa
 - Key updates ([RFC 9001 §6])
 - Connection migration and NAT rebinding, with path validation ([RFC 9000 §9])
 - Multiple simultaneous paths ([RFC 10069])
+- Address discovery ([draft-ietf-quic-address-discovery]-01)
+- NAT traversal ([draft-seemann-quic-nat-traversal]-04), with the server address advertisements it builds on ([draft-munizaga-quic-alternative-server-address]-02)
 - Server address validation with Retry tokens, plus per-address admission limits ([RFC 9000 §8.1])
 - Detection of incoming stateless resets ([RFC 9000 §10.3])
 
@@ -243,6 +305,9 @@ Enable any combination, as long as there is at least one key exchange, one signa
 [RFC 9438]: https://www.rfc-editor.org/rfc/rfc9438
 [RFC 10024]: https://www.rfc-editor.org/rfc/rfc10024
 [RFC 10069]: https://www.rfc-editor.org/rfc/rfc10069
+[draft-ietf-quic-address-discovery]: https://datatracker.ietf.org/doc/draft-ietf-quic-address-discovery/
+[draft-munizaga-quic-alternative-server-address]: https://datatracker.ietf.org/doc/draft-munizaga-quic-alternative-server-address/
+[draft-seemann-quic-nat-traversal]: https://datatracker.ietf.org/doc/draft-seemann-quic-nat-traversal/
 [draft-ietf-tls-mlkem]: https://datatracker.ietf.org/doc/draft-ietf-tls-mlkem/
 
 ## License

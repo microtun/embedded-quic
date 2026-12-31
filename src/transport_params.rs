@@ -1,6 +1,7 @@
 //! QUIC transport parameters (RFC 9000 §18).
 
 use crate::codec::{BufferFull, Reader, Writer, varint_len};
+use crate::config::AddressDiscovery;
 use crate::packet::{MIN_INITIAL_SIZE, Version, VersionList};
 use crate::types::{ConnectionId, MAX_STREAMS_LIMIT, RESET_TOKEN_LEN, TransportError, code};
 
@@ -39,6 +40,10 @@ mod id {
     pub const VERSION_INFORMATION: u64 = 0x11; // RFC 9368 §10.1
     pub const MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20; // RFC 9221 §3
     pub const INITIAL_MAX_PATH_ID: u64 = 0x3e; // RFC 10069 §2.1
+    pub const ADDRESS_DISCOVERY: u64 = 0x9f81_a176; // draft-ietf-quic-address-discovery-01
+    // draft-munizaga-quic-alternative-server-address-02 (provisional)
+    pub const ALTERNATIVE_ADDRESS: u64 = 0xff_0969_d85c;
+    pub const NAT_TRAVERSAL: u64 = 0x3d7e_9f0b_ca12_fea6; // draft-seemann-quic-nat-traversal-04
 }
 
 /// RFC 9368 §3 Version Information. Only the available versions we support are
@@ -90,6 +95,18 @@ pub struct TransportParams {
     /// Highest path ID the sender accepts at first (RFC 10069 §2.1); `None`
     /// means it does not support multipath.
     pub initial_max_path_id: Option<u32>,
+    pub address_discovery: AddressDiscovery,
+    /// Client only: ALTERNATIVE_ADDRESS frames are welcome.
+    pub alternative_address: bool,
+    pub nat_traversal: Option<NatTraversal>,
+}
+
+/// The nat_traversal parameter, whose value depends on the sender's role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NatTraversal {
+    /// The initial limit on the number of grants.
+    Client(u64),
+    Server,
 }
 
 impl TransportParams {
@@ -114,6 +131,9 @@ impl TransportParams {
         version_information: None,
         max_datagram_frame_size: 0,
         initial_max_path_id: None,
+        address_discovery: AddressDiscovery::Disabled,
+        alternative_address: false,
+        nat_traversal: None,
     };
 
     pub fn encode(&self, w: &mut Writer) -> Result<(), BufferFull> {
@@ -199,6 +219,18 @@ impl TransportParams {
         }
         if let Some(max) = self.initial_max_path_id {
             int(w, id::INITIAL_MAX_PATH_ID, max.into())?;
+        }
+        if let Some(v) = self.address_discovery.wire() {
+            int(w, id::ADDRESS_DISCOVERY, v)?;
+        }
+        if self.alternative_address {
+            // No address types beyond the ones that are always supported.
+            bytes(w, id::ALTERNATIVE_ADDRESS, &[])?;
+        }
+        match self.nat_traversal {
+            Some(NatTraversal::Client(grants)) => int(w, id::NAT_TRAVERSAL, grants)?,
+            Some(NatTraversal::Server) => bytes(w, id::NAT_TRAVERSAL, &[])?,
+            None => {}
         }
         Ok(())
     }
@@ -361,6 +393,36 @@ impl TransportParams {
                         .map_err(|_| err("initial_max_path_id above 2^32-1"))?;
                     p.initial_max_path_id = Some(max);
                 }
+                id::ADDRESS_DISCOVERY => {
+                    p.address_discovery =
+                        AddressDiscovery::from_wire(int()?).ok_or(err("bad address_discovery"))?;
+                }
+                id::ALTERNATIVE_ADDRESS => {
+                    if from_server {
+                        return Err(err("alternative_address from server"));
+                    }
+                    // Further address types: strictly increasing, and of no
+                    // use to us.
+                    let mut types = Reader::new(val);
+                    let mut last = None;
+                    while !types.is_empty() {
+                        let t = types.varint().map_err(|_| err("bad address type"))?;
+                        if last.is_some_and(|l| t <= l) {
+                            return Err(err("address types out of order"));
+                        }
+                        last = Some(t);
+                    }
+                    p.alternative_address = true;
+                }
+                id::NAT_TRAVERSAL => {
+                    p.nat_traversal = Some(if !from_server {
+                        NatTraversal::Client(int()?)
+                    } else if val.is_empty() {
+                        NatTraversal::Server
+                    } else {
+                        return Err(err("nat_traversal from server not empty"));
+                    });
+                }
                 _ => {} // unknown / GREASE: ignore
             }
         }
@@ -371,6 +433,9 @@ impl TransportParams {
             && p.initial_scid.is_some_and(|cid| cid.is_empty())
         {
             return Err(err("preferred address with zero-length initial cid"));
+        }
+        if !from_server && p.nat_traversal.is_some() && !p.alternative_address {
+            return Err(err("nat_traversal without alternative_address"));
         }
         if from_server && p.original_dcid.is_none() {
             return Err(err("missing original_destination_connection_id"));
@@ -400,6 +465,64 @@ mod tests {
                 .reason,
             "duplicate parameter"
         );
+    }
+
+    #[test]
+    fn address_extensions() {
+        // The parameters after an empty initial_source_connection_id (and for
+        // a server, original_destination_connection_id).
+        let decode = |params: &[(u64, &[u8])], from_server: bool| {
+            let mut buf = [0; 128];
+            let mut w = Writer::new(&mut buf);
+            for (id, v) in [(id::INITIAL_SCID, &[][..]), (id::ORIGINAL_DCID, &[])]
+                .iter()
+                .take(1 + from_server as usize)
+                .chain(params)
+            {
+                w.varint(*id).unwrap();
+                w.varint(v.len() as u64).unwrap();
+                w.bytes(v).unwrap();
+            }
+            let p = TransportParams::decode(w.written(), from_server);
+            if let Err(e) = &p {
+                assert_eq!(e.code, code::TRANSPORT_PARAMETER_ERROR);
+            } else {
+                // Survives re-encoding.
+                let mut buf = [0; 128];
+                let mut w = Writer::new(&mut buf);
+                p.unwrap().encode(&mut w).unwrap();
+                assert_eq!(TransportParams::decode(w.written(), from_server), p);
+            }
+            p
+        };
+        let ad = |v: &'static [u8]| decode(&[(0x9f81a176, v)], true).map(|p| p.address_discovery);
+        assert_eq!(ad(&[0]), Ok(AddressDiscovery::Provide));
+        assert_eq!(ad(&[1]), Ok(AddressDiscovery::Receive));
+        assert_eq!(ad(&[2]), Ok(AddressDiscovery::Both));
+        for bad in [&[][..], &[3], &[0, 0]] {
+            assert!(ad(bad).is_err());
+        }
+
+        const ALT: u64 = 0xff0969d85c;
+        const NAT: u64 = 0x3d7e9f0bca12fea6;
+        for (types, ok) in [
+            (&[][..], true),
+            (&[3, 9], true),
+            (&[3, 3], false),
+            (&[4, 3], false),
+            (&[0x40], false),
+        ] {
+            assert_eq!(decode(&[(ALT, types)], false).is_ok(), ok, "{types:?}");
+        }
+        assert!(decode(&[(ALT, &[])], true).is_err());
+        let p = decode(&[(NAT, &[7]), (ALT, &[])], false).unwrap();
+        assert_eq!(p.nat_traversal, Some(NatTraversal::Client(7)));
+        assert!(decode(&[(NAT, &[7])], false).is_err());
+        assert!(decode(&[(NAT, &[]), (ALT, &[])], false).is_err());
+        assert!(decode(&[(NAT, &[7, 7]), (ALT, &[])], false).is_err());
+        let p = decode(&[(NAT, &[])], true).unwrap();
+        assert_eq!(p.nat_traversal, Some(NatTraversal::Server));
+        assert!(decode(&[(NAT, &[7])], true).is_err());
     }
 
     #[test]

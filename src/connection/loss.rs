@@ -5,8 +5,15 @@ use super::*;
 /// Flag above any packet size in the per-ACK growth list.
 const ACK_GROWS: u32 = 1 << 16;
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
-    Connection<'a, S, B, P, D, M>
+impl<
+    'a,
+    const S: usize,
+    const B: usize,
+    const P: usize,
+    const D: usize,
+    const M: usize,
+    const H: usize,
+> Connection<'a, S, B, P, D, M, H>
 {
     pub(super) fn on_ack(
         &mut self,
@@ -184,6 +191,8 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
             cids.retire_outstanding = cids.retire_outstanding.saturating_sub(1);
         }
         self.settle_path_frames(&p, true);
+        self.settle_report(&p, true);
+        self.settle_nat_frames(&p, true);
         for si in 0..S {
             let s = &mut self.streams[si];
             if !s.active {
@@ -252,6 +261,8 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
             self.with_slot(p.retire_slot as usize, |c| c.requeue_retire(p.retire_seq));
         }
         self.settle_path_frames(p, false);
+        self.settle_report(p, false);
+        self.settle_nat_frames(p, false);
         for (si, s) in self.streams.iter_mut().enumerate() {
             let bit = 1u32 << si;
             if !s.active {

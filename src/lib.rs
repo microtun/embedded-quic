@@ -33,7 +33,7 @@ mod tls;
 mod transport_params;
 mod types;
 
-pub use config::{Config, CongestionControl, Identity, PeerAuth};
+pub use config::{AddressDiscovery, Config, CongestionControl, Identity, PeerAuth};
 pub use connection::{CloseReason, Connection, DropCounts, DropReason, Event, PathStats, Stats};
 #[cfg(feature = "alloc")]
 pub use endpoint::HeapStore;

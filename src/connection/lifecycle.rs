@@ -34,8 +34,15 @@ impl CloseState {
     };
 }
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
-    Connection<'a, S, B, P, D, M>
+impl<
+    'a,
+    const S: usize,
+    const B: usize,
+    const P: usize,
+    const D: usize,
+    const M: usize,
+    const H: usize,
+> Connection<'a, S, B, P, D, M, H>
 {
     pub(super) fn fail(&mut self, now: Instant, e: TransportError) {
         debug!(
@@ -145,7 +152,11 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
         if self.take_datagram_event() {
             return Some(Event::DatagramReceived);
         }
-        if let Some(ev) = self.take_path_event() {
+        if let Some(ev) = self
+            .take_path_event()
+            .or_else(|| self.take_observed_event())
+            .or_else(|| self.take_nat_event())
+        {
             return Some(ev);
         }
         if let Some(r) = self.pending_close_event() {
@@ -175,6 +186,8 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
             || (0..S).any(|i| self.streams[i].active && self.streams[i].has_pending_events())
             || self.has_datagram_event()
             || self.has_path_event()
+            || self.has_observed_event()
+            || self.has_nat_event()
             || self.pending_close_event().is_some()
     }
 }

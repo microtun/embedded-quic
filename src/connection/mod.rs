@@ -15,9 +15,10 @@ use crate::stream::{Chunk, CryptoRecv, RecvBuf, RecvError, SendBuf, StreamId};
 use crate::tls::{HandshakeSink, Level, Tls, client_hello_version_information};
 use crate::transport_params::{
     DEFAULT_ACK_DELAY_EXPONENT, DEFAULT_MAX_ACK_DELAY_MS, MAX_UDP_PAYLOAD_SIZE,
-    MIN_ACTIVE_CID_LIMIT, TransportParams, VersionInformation,
+    MIN_ACTIVE_CID_LIMIT, NatTraversal, TransportParams, VersionInformation,
 };
 use crate::types::*;
+use core::net::SocketAddr;
 use zeroize::{Zeroize, Zeroizing};
 
 // CRYPTO send capacity per level: exactly the largest flight we encode at
@@ -78,7 +79,7 @@ const FRAME_OFFSET_ESTIMATE: u64 = 1 << 20;
 // Local per-packet ACK frame byte budget.
 const ACK_FRAME_BUDGET: usize = 128;
 // Local buffer capacity for encoding our transport parameters.
-const LOCAL_TP_CAPACITY: usize = 128;
+const LOCAL_TP_CAPACITY: usize = 160;
 // Local minimum payload space before attempting to build a packet.
 const MIN_BUILD_PAYLOAD: usize = 24;
 // RFC 9000 §10.3: minimum Stateless Reset size is 5 opaque bytes + token.
@@ -290,6 +291,31 @@ pub enum Event {
     /// be validated. `code` is the reason given, one of the codes for
     /// PATH_ABANDON in [`code`](crate::code) or `NO_ERROR`.
     PathClosed { id: MultipathId, code: u64 },
+    /// The peer told us the address it sees us at on a network path, or a new
+    /// one (see [`Config::address_discovery`]). Behind a NAT this is the
+    /// address outside it.
+    ObservedAddress { path: PathId, address: SocketAddr },
+    /// Client: the server advertised a new set of addresses; see
+    /// [`Connection::server_addresses`].
+    ServerAddresses,
+    /// Client: the server granted NAT traversal attempts; see
+    /// [`Connection::punch`].
+    PunchAvailable,
+    /// Server: the client asks for a NAT traversal attempt between its address
+    /// `client` and the advertised address `server` with this
+    /// [`base`](AlternativeAddress::base). Answer soon with
+    /// [`accept_punch`](Connection::accept_punch) or
+    /// [`reject_punch`](Connection::reject_punch).
+    PunchRequested {
+        id: u64,
+        client: SocketAddr,
+        server: SocketAddr,
+        base: u32,
+    },
+    /// Our side of a NAT traversal attempt succeeded or failed.
+    PunchDone { id: u64, status: PunchStatus },
+    /// So did the peer's, or it did not take part.
+    PunchPeerDone { id: u64, status: PunchStatus },
     /// The connection ended. No further events follow.
     Closed(CloseReason),
 }
@@ -497,6 +523,11 @@ impl Space {
 
     fn ack_due(&self) -> bool {
         self.ack_unsent && self.ack_now
+    }
+
+    /// Whether `pn` was received before, or is too old to tell.
+    fn is_duplicate(&self, pn: u64) -> bool {
+        self.rx.contains(pn) || pn < self.rx_floor
     }
 
     /// ACK Delay field for an acknowledgment of 1-RTT packets sent now.
@@ -994,6 +1025,9 @@ pub struct Stats {
 /// * `M`: paths that may be used besides the initial one, max 7 (RFC 10069).
 ///   0 (the default) disables multipath and reserves no space for it. See
 ///   [`open_path`](Self::open_path).
+/// * `H`: NAT traversal ("hole punching") attempts at a time, and other
+///   addresses a server may advertise, max 16. 0 (the default) disables both
+///   and reserves no space for them. See [`punch`](Self::punch).
 ///
 /// See the README for choosing capacities based on bandwidth-delay product.
 ///
@@ -1009,6 +1043,7 @@ pub struct Connection<
     const P: usize = 48,
     const D: usize = 0,
     const M: usize = 0,
+    const H: usize = 0,
 > {
     cfg: Option<&'a Config<'a>>,
     version: Version,
@@ -1049,12 +1084,21 @@ pub struct Connection<
     close: CloseState,
     path: PathState,
     mp: Multipath<P, M>,
+    observe: Observer<M>,
+    nat: Nat<H>,
     stats: Stats,
     datagrams: Datagrams<D>,
 }
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize> Default
-    for Connection<'a, S, B, P, D, M>
+impl<
+    'a,
+    const S: usize,
+    const B: usize,
+    const P: usize,
+    const D: usize,
+    const M: usize,
+    const H: usize,
+> Default for Connection<'a, S, B, P, D, M, H>
 {
     fn default() -> Self {
         Self::new()
@@ -1068,6 +1112,8 @@ mod keys;
 mod lifecycle;
 mod loss;
 mod multipath;
+mod nat;
+mod observe;
 mod path;
 mod rx;
 mod streams;
@@ -1080,12 +1126,21 @@ use handshake::HandshakeState;
 use lifecycle::{CloseFrame, CloseState};
 pub use multipath::PathStats;
 use multipath::{Multipath, Stage};
+use nat::Nat;
+use observe::Observer;
 use path::PathState;
 use streams::{ClosedStreams, FlowControl, StreamLimits};
 use timers::Timers;
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
-    Connection<'a, S, B, P, D, M>
+impl<
+    'a,
+    const S: usize,
+    const B: usize,
+    const P: usize,
+    const D: usize,
+    const M: usize,
+    const H: usize,
+> Connection<'a, S, B, P, D, M, H>
 {
     /// An idle connection. `const`, so it can be initialized in static storage.
     pub const fn new() -> Self {
@@ -1125,6 +1180,8 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
             close: CloseState::NEW,
             path: PathState::NEW,
             mp: Multipath::new(),
+            observe: Observer::NEW,
+            nat: Nat::new(),
             stats: Stats {
                 smoothed_rtt_us: 0,
                 min_rtt_us: 0,
@@ -1270,6 +1327,8 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
         self.close = CloseState::NEW;
         self.path = PathState::NEW;
         self.mp.reset();
+        self.observe = Observer::NEW;
+        self.nat.reset();
         self.stats = Stats::default();
         self.datagrams.reset();
         Ok(())
@@ -1314,6 +1373,9 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
         p.version_information = Some(VersionInformation::local(self.version, self.cfg().versions));
         p.max_datagram_frame_size = Self::LOCAL_MAX_DATAGRAM_FRAME;
         p.initial_max_path_id = Self::INITIAL_MAX_PATH_ID;
+        p.address_discovery = self.cfg().address_discovery;
+        p.alternative_address = self.is_client && H > 0;
+        p.nat_traversal = self.local_nat_traversal();
         self.local_tp
             .resize(LOCAL_TP_CAPACITY, 0)
             .expect("inline capacity");

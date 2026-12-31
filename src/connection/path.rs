@@ -57,8 +57,15 @@ impl Drop for PathState {
     }
 }
 
-impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M: usize>
-    Connection<'a, S, B, P, D, M>
+impl<
+    'a,
+    const S: usize,
+    const B: usize,
+    const P: usize,
+    const D: usize,
+    const M: usize,
+    const H: usize,
+> Connection<'a, S, B, P, D, M, H>
 {
     /// Connection IDs under which datagrams for this connection may arrive.
     /// Includes the two issued IDs and the server's original DCID (for
@@ -79,7 +86,9 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
 
     pub fn accepts_local_cid(&self, cid: &ConnectionId) -> bool {
         !cid.is_empty()
-            && (self.local_cids().contains(cid) || self.slot_of_local_cid(cid).is_some())
+            && (self.local_cids().contains(cid)
+                || self.slot_of_local_cid(cid).is_some()
+                || self.nat.attempt_of_cid(cid).is_some())
     }
 
     /// The network path currently used for ordinary traffic. With several
@@ -169,7 +178,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
         let mut token = [0; RESET_TOKEN_LEN];
         token.copy_from_slice(&bytes[LOCAL_CID_LEN..]);
         // Never introduce ambiguous routing within this connection.
-        if cid == self.scid || cid == self.odcid || self.slot_of_local_cid(&cid).is_some() {
+        if cid == self.scid || cid == self.odcid || self.accepts_local_cid(&cid) {
             bytes.zeroize();
             return;
         }
@@ -269,13 +278,10 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
         let mut challenge = None;
         let mut r = Reader::new(payload);
         while !r.is_empty() {
-            match frame::parse(&mut r)?.0 {
-                Frame::PathChallenge(d) => challenge = Some(d),
-                Frame::Padding
-                | Frame::PathResponse(_)
-                | Frame::NewConnectionId { .. }
-                | Frame::PathNewConnectionId { .. } => {}
-                _ => non_probing = true,
+            let f = frame::parse(&mut r)?.0;
+            non_probing |= !f.is_probing();
+            if let Frame::PathChallenge(d) = f {
+                challenge = Some(d);
             }
         }
         let newest = non_probing && self.path.largest_non_probing.is_none_or(|old| pn > old);
@@ -399,11 +405,6 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
         {
             return None;
         }
-        let path_id = self.path_id();
-        let app = self.app.as_ref()?;
-        if app.tx_phase_count >= AEAD_CONFIDENTIALITY_LIMIT - 1 {
-            return None;
-        }
         let dcid = if p.needs_fresh_cid {
             let (seq, cid, _) = self.peer_cids.spare?;
             if p.fresh_seq.is_some_and(|old| old != seq) {
@@ -419,9 +420,6 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
             return None;
         }
         let pn = self.spaces[Application.index()].next_pn;
-        if pn > crate::codec::VARINT_MAX {
-            return None;
-        }
         let pnl = packet::pn_len(pn, self.spaces[Application.index()].largest_acked);
         let hdr_len = 1 + dcid.len() + pnl;
         let limit = p
@@ -448,16 +446,7 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
             return None;
         }
         let token = if send_challenge {
-            let nonce = self.path.nonce.checked_add(1)?;
-            let mut token = [0; frame::PATH_DATA_LEN];
-            crypto::hkdf_expand_label(
-                &self.path.secret,
-                b"quic path challenge",
-                &nonce.to_be_bytes(),
-                &mut token,
-            );
-            self.path.nonce = nonce;
-            Some(token)
+            Some(self.next_challenge()?)
         } else {
             None
         };
@@ -468,6 +457,76 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
                 + TAG_LEN
                 + frame::PATH_FRAME_LEN * (send_response as usize + send_challenge as usize)
         };
+        // Written out here, as `write_report` needs the connection.
+        let mut report = [0; frame::OBSERVED_ADDRESS_LEN];
+        let mut report_len = 0;
+        if total == MAX_DATAGRAM {
+            let mut w = Writer::new(&mut report);
+            let _ = self.write_report(&mut w, p.id);
+            report_len = w.len();
+        }
+        let response = p.response.take();
+        self.seal_probe(out, &dcid, total, |w| {
+            if let Some(d) = response {
+                w.varint(frame::ty::PATH_RESPONSE)?;
+                w.bytes(&d)?;
+            }
+            if let Some(d) = token {
+                w.varint(frame::ty::PATH_CHALLENGE)?;
+                w.bytes(&d)?;
+            }
+            w.bytes(&report[..report_len])
+        })?;
+        if let Some(token) = token {
+            p.tokens[p.attempts] = Some((token, total >= MAX_DATAGRAM));
+            p.attempts += 1;
+            p.next_probe = now.add_us(p.interval);
+            p.retry_armed = true;
+        }
+        if p.needs_fresh_cid {
+            p.fresh_seq = self.peer_cids.spare.map(|(seq, _, _)| seq);
+        }
+        p.tx = p.tx.saturating_add(total as u64);
+        self.path.candidate = Some(p);
+        Some(total)
+    }
+
+    /// Unpredictable data for a PATH_CHALLENGE, never the same twice.
+    pub(super) fn next_challenge(&mut self) -> Option<[u8; frame::PATH_DATA_LEN]> {
+        let nonce = self.path.nonce.checked_add(1)?;
+        let mut token = [0; frame::PATH_DATA_LEN];
+        crypto::hkdf_expand_label(
+            &self.path.secret,
+            b"quic path challenge",
+            &nonce.to_be_bytes(),
+            &mut token,
+        );
+        self.path.nonce = nonce;
+        Some(token)
+    }
+
+    /// Build a 1-RTT packet of `total` bytes to `dcid` with the frames that
+    /// `write` adds, padded, which loss recovery does not track.
+    pub(super) fn seal_probe(
+        &mut self,
+        out: &mut [u8],
+        dcid: &ConnectionId,
+        total: usize,
+        write: impl FnOnce(&mut Writer) -> Result<(), BufferFull>,
+    ) -> Option<usize> {
+        let path_id = self.path_id();
+        let space = &self.spaces[Application.index()];
+        let pn = space.next_pn;
+        let pnl = packet::pn_len(pn, space.largest_acked);
+        let hdr_len = 1 + dcid.len() + pnl;
+        let app = self.app.as_mut()?;
+        if pn > crate::codec::VARINT_MAX
+            || app.tx_phase_count >= AEAD_CONFIDENTIALITY_LIMIT - 1
+            || total < hdr_len + packet::MAX_PN_LEN + TAG_LEN
+            || out.len() < total
+        {
+            return None;
+        }
         {
             let mut w = Writer::new(&mut out[..hdr_len]);
             w.u8(packet::FIXED_BIT
@@ -481,37 +540,18 @@ impl<'a, const S: usize, const B: usize, const P: usize, const D: usize, const M
         let (payload, tag) = rest.split_at_mut(total - hdr_len - TAG_LEN);
         {
             let mut w = Writer::new(payload);
-            if let Some(d) = p.response.take() {
-                w.varint(frame::ty::PATH_RESPONSE).ok()?;
-                w.bytes(&d).ok()?;
-            }
-            if let Some(d) = token {
-                w.varint(frame::ty::PATH_CHALLENGE).ok()?;
-                w.bytes(&d).ok()?;
-            }
+            write(&mut w).ok()?;
             let remaining = w.remaining();
             w.skip(remaining).ok()?;
         }
         tag.copy_from_slice(&app.tx.seal_on_path(path_id, pn, header, payload));
         packet::protect_header(&mut out[..total], hdr_len - pnl, pnl, &app.tx_hp);
         self.spaces[Application.index()].next_pn += 1;
-        let app = self.app.as_mut().unwrap();
         if app.tx_phase_first_pn.is_none() {
             app.tx_phase_first_pn = Some(pn);
         }
         app.tx_phase_count += 1;
         self.stats.packets_sent += 1;
-        if let Some(token) = token {
-            p.tokens[p.attempts] = Some((token, total >= MAX_DATAGRAM));
-            p.attempts += 1;
-            p.next_probe = now.add_us(p.interval);
-            p.retry_armed = true;
-        }
-        if p.needs_fresh_cid {
-            p.fresh_seq = self.peer_cids.spare.map(|(seq, _, _)| seq);
-        }
-        p.tx = p.tx.saturating_add(total as u64);
-        self.path.candidate = Some(p);
         Some(total)
     }
 }

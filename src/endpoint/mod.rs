@@ -8,8 +8,9 @@ use crate::connection::{Connection, Event, MIN_STATELESS_RESET_LEN};
 use crate::entropy::FillResult;
 use crate::packet::MIN_INITIAL_SIZE;
 use crate::transport_params::MAX_UDP_PAYLOAD_SIZE;
-use crate::types::{ConnectionId, Instant, LOCAL_CID_LEN};
+use crate::types::{ConnectionId, Error, Instant, LOCAL_CID_LEN};
 use core::hash::Hash;
+use core::net::SocketAddr;
 use defmt_or_log::trace;
 
 mod retry;
@@ -63,7 +64,7 @@ pub struct EndpointDrops {
     pub unacceptable_initial: u64,
     /// A known connection ID from an address that the connection is not
     /// using or validating (one new address is validated at a time, plus two
-    /// for each additional multipath path). When
+    /// for each additional multipath path and NAT traversal attempt). When
     /// the connection itself refused the new path, it also counts the
     /// datagram as [`DropReason::WrongPath`](crate::DropReason::WrongPath).
     pub wrong_address: u64,
@@ -202,7 +203,7 @@ impl RetryBudget {
 /// `poll_event`, [`handle_timeout`](Self::handle_timeout), or
 /// [`handle_datagram`](Self::handle_datagram) (when a slot is needed); after
 /// that its [`ConnHandle`] no longer resolves. The capacity parameters `S`,
-/// `B`, `P`, `D` and `M` must match the store and use the same units as
+/// `B`, `P`, `D`, `M` and `H` must match the store and use the same units as
 /// [`Connection`].
 pub struct Endpoint<
     'a,
@@ -213,10 +214,12 @@ pub struct Endpoint<
     const P: usize = 48,
     const D: usize = 0,
     const M: usize = 0,
+    const H: usize = 0,
 > {
     cfg: &'a Config<'a>,
     store: St,
     retry: Option<RetryTokens>,
+    socket_addr: Option<fn(&A) -> Option<SocketAddr>>,
     admission: AdmissionLimits,
     admission_window: Instant,
     admission_count: u32,
@@ -237,15 +240,17 @@ impl<
     const P: usize,
     const D: usize,
     const M: usize,
-> Endpoint<'a, A, St, S, B, P, D, M>
+    const H: usize,
+> Endpoint<'a, A, St, S, B, P, D, M, H>
 where
-    St: SlotStore<'a, A, S, B, P, D, M>,
+    St: SlotStore<'a, A, S, B, P, D, M, H>,
 {
     pub const fn new(cfg: &'a Config<'a>, store: St) -> Self {
         Self {
             cfg,
             store,
             retry: None,
+            socket_addr: None,
             admission: AdmissionLimits::DEFAULT,
             admission_window: Instant(0),
             admission_count: 0,
@@ -278,6 +283,45 @@ where
         *c = c.saturating_add(1);
         trace!("embedded-quic: endpoint dropped datagram: {:?}", why);
         Handled::Dropped
+    }
+
+    /// Give connections the socket address of their clients, for those that
+    /// want to know their own (see
+    /// [`Config::address_discovery`](crate::Config::address_discovery)).
+    /// `socket_addr` extracts it from your address type.
+    pub fn observe_addresses(&mut self, socket_addr: fn(&A) -> Option<SocketAddr>) {
+        self.socket_addr = Some(socket_addr);
+    }
+
+    /// Take part in the NAT traversal attempt that
+    /// [`Event::PunchRequested`] announced for connection `h`. `to` is the
+    /// client's address from the event; if you serve several sockets, your
+    /// address type must also say which to use, here the one that the event
+    /// names as `base`. See [`Connection::accept_punch`], which this replaces,
+    /// for what to check first.
+    ///
+    /// Fails with [`Error::InvalidState`] if the connection is gone or the
+    /// attempt is not waiting for an answer.
+    pub fn accept_punch(
+        &mut self,
+        now: Instant,
+        h: ConnHandle,
+        id: u64,
+        to: A,
+    ) -> Result<(), Error> {
+        let slot = self
+            .store
+            .get(h.0)
+            .filter(|s| s.generation == h.1)
+            .ok_or(Error::InvalidState)?;
+        slot.sync_paths();
+        if let Some(path) = slot.path_of(to) {
+            return slot.conn.accept_punch(now, id, path);
+        }
+        let path = slot.new_path().ok_or(Error::WouldBlock)?;
+        slot.conn.accept_punch(now, id, path)?;
+        slot.learn(path, to);
+        Ok(())
     }
 
     /// Require new clients to complete a stateless Retry before any
@@ -375,7 +419,7 @@ where
         None
     }
 
-    pub fn connection(&mut self, h: ConnHandle) -> Option<&mut Connection<'a, S, B, P, D, M>> {
+    pub fn connection(&mut self, h: ConnHandle) -> Option<&mut Connection<'a, S, B, P, D, M, H>> {
         self.store
             .get(h.0)
             .filter(|s| s.generation == h.1)
@@ -414,13 +458,14 @@ where
         reply: &mut [u8],
         mut rng: impl FnMut(&mut [u8]) -> R,
     ) -> Handled {
+        let remote = self.socket_addr.and_then(|f| f(&from));
         match peek(datagram) {
             Route::Drop => self.reset_fallback(now, from, datagram),
             Route::UnsupportedVersion { respond } => self.refuse_version(respond, datagram, reply),
             Route::Existing { dcid } => match self.find(&dcid) {
                 Some(i) => {
                     let slot = self.store.get(i).unwrap();
-                    let (routed, processed) = Self::deliver(slot, now, from, datagram);
+                    let (routed, processed) = Self::deliver(slot, now, from, remote, datagram);
                     let handle = ConnHandle(i, slot.generation);
                     // The connection counted its own drop; only a reset for
                     // another connection remains to be checked.
@@ -447,7 +492,8 @@ where
                     }
                     // Not necessarily the initial path: the client may have
                     // migrated since.
-                    slot.conn.handle_datagram(now, slot.peer_path(), datagram);
+                    let path = slot.peer_path();
+                    slot.conn.process_datagram_from(now, path, remote, datagram);
                     return Handled::Delivered(ConnHandle(i, slot.generation));
                 }
                 if !self.cfg.versions.contains(&version) {
@@ -529,15 +575,16 @@ where
     /// Returns whether the datagram's source address is acceptable to the
     /// connection, and whether the connection processed the datagram.
     fn deliver(
-        slot: &mut Slot<'a, A, S, B, P, D, M>,
+        slot: &mut Slot<'a, A, S, B, P, D, M, H>,
         now: Instant,
         from: A,
+        remote: Option<SocketAddr>,
         datagram: &mut [u8],
     ) -> (bool, bool) {
         slot.sync_paths();
         if let Some(path) = slot.path_of(from) {
             let known = slot.peer == Some(from);
-            let processed = slot.conn.process_datagram(now, path, datagram);
+            let processed = slot.conn.process_datagram_from(now, path, remote, datagram);
             let routed = known || slot.conn.uses_network_path(path);
             slot.sync_paths();
             return (routed || Self::was_reset(slot, processed), processed);
@@ -547,7 +594,7 @@ where
         };
         // A routed CID is not proof of authenticity. Only keep the new address
         // if the connection actually accepted an authenticated packet on it.
-        let processed = slot.conn.process_datagram(now, path, datagram);
+        let processed = slot.conn.process_datagram_from(now, path, remote, datagram);
         let routed = slot.conn.uses_network_path(path);
         if routed {
             slot.learn(path, from);
@@ -556,7 +603,7 @@ where
         (routed || Self::was_reset(slot, processed), processed)
     }
 
-    fn was_reset(slot: &Slot<'a, A, S, B, P, D, M>, processed: bool) -> bool {
+    fn was_reset(slot: &Slot<'a, A, S, B, P, D, M, H>, processed: bool) -> bool {
         processed && slot.conn.close_reason() == Some(crate::CloseReason::StatelessReset)
     }
 

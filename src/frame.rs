@@ -1,7 +1,10 @@
 //! QUIC frame parsing and encoding (RFC 9000 §19).
 
 use crate::codec::{BufferFull, Reader, Truncated, Writer, varint_len};
-use crate::types::{MAX_CID_LEN, MAX_STREAMS_LIMIT, RESET_TOKEN_LEN, TransportError, code};
+use crate::types::{
+    MAX_CID_LEN, MAX_STREAMS_LIMIT, PunchStatus, RESET_TOKEN_LEN, TransportError, code,
+};
+use core::net::{IpAddr, SocketAddr};
 
 // STREAM frame type flags (RFC 9000 §19.8).
 const STREAM_OFF_BIT: u64 = 0x04;
@@ -24,6 +27,30 @@ const MP_TYPE_LEN: usize = 2;
 pub(crate) const MP_PATH_FRAME_LEN: usize = MP_TYPE_LEN + 8;
 /// Upper bound for a multipath frame with a path ID and one other varint.
 pub(crate) const MP_PATH_VARINT_FRAME_LEN: usize = MP_PATH_FRAME_LEN + crate::codec::MAX_VARINT_LEN;
+
+/// Encoded size of the frame types of the address discovery, alternative
+/// address and NAT traversal extensions.
+const EXT_TYPE_LEN: usize = 4;
+/// Longest IP address and a port.
+const ADDRESS_LEN: usize = 16 + 2;
+pub(crate) const OBSERVED_ADDRESS_LEN: usize =
+    EXT_TYPE_LEN + crate::codec::MAX_VARINT_LEN + ADDRESS_LEN;
+/// Upper bound for the NAT traversal frames that consist of varints.
+pub(crate) const PUNCH_VARINTS_LEN: usize = EXT_TYPE_LEN + 2 * crate::codec::MAX_VARINT_LEN;
+/// Upper bound for a PUNCH_GRANT we send.
+pub(crate) const PUNCH_GRANT_LEN: usize =
+    EXT_TYPE_LEN + crate::codec::MAX_VARINT_LEN + 2 * (1 + crate::types::LOCAL_CID_LEN);
+/// Upper bound for a PUNCH_REQUEST we send.
+pub(crate) const PUNCH_REQUEST_LEN: usize = EXT_TYPE_LEN
+    + 3 * crate::codec::MAX_VARINT_LEN
+    + 1
+    + crate::types::LOCAL_CID_LEN
+    + 1
+    + ADDRESS_LEN;
+// Address types in ALTERNATIVE_ADDRESS and PUNCH_REQUEST.
+const CURRENT_PATH: u64 = 0;
+const IPV4: u64 = 1;
+const IPV6: u64 = 2;
 
 /// Frame type registry (RFC 9000 §19).
 pub mod ty {
@@ -67,6 +94,16 @@ pub mod ty {
     pub const MAX_PATH_ID: u64 = 0x3e7a;
     pub const PATHS_BLOCKED: u64 = 0x3e7b;
     pub const PATH_CIDS_BLOCKED: u64 = 0x3e7c;
+    // draft-ietf-quic-address-discovery-01 §4.1
+    pub const OBSERVED_ADDRESS_V4: u64 = 0x9f81a6;
+    pub const OBSERVED_ADDRESS_V6: u64 = 0x9f81a7;
+    // draft-munizaga-quic-alternative-server-address-02 (provisional)
+    pub const ALTERNATIVE_ADDRESS: u64 = 0x1d58_45e2;
+    // draft-seemann-quic-nat-traversal-04 §8
+    pub const PUNCH_REQUEST: u64 = 0x3d_7e92;
+    pub const PUNCH_DONE: u64 = 0x3d_7e95;
+    pub const PUNCH_GRANT: u64 = 0x3d_7e96;
+    pub const MAX_PUNCH_GRANTS: u64 = 0x3d_7e97;
 }
 
 /// Raw ACK range data; iterate with [`AckFrame::ranges`].
@@ -111,6 +148,31 @@ impl Iterator for AckRangeIter<'_> {
         }
         Some(cur)
     }
+}
+
+/// Entries of an ALTERNATIVE_ADDRESS frame, validated by the parser.
+#[derive(Clone, Copy, Debug)]
+pub struct AddressEntries<'a> {
+    count: u64,
+    raw: &'a [u8],
+}
+
+impl<'a> AddressEntries<'a> {
+    /// Priority hint and address of each entry in order, `None` being the
+    /// one for the current path.
+    pub fn iter(&self) -> impl Iterator<Item = Option<(u64, SocketAddr)>> + 'a {
+        let mut r = Reader::new(self.raw);
+        (0..self.count).map_while(move |_| parse_entry(&mut r).ok())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PunchRequest<'a> {
+    pub grant: u64,
+    pub cid: &'a [u8],
+    pub client: SocketAddr,
+    pub seq: u64,
+    pub index: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -208,6 +270,24 @@ pub enum Frame<'a> {
         path: u64,
         next_seq: u64,
     },
+    ObservedAddress {
+        seq: u64,
+        address: SocketAddr,
+    },
+    AlternativeAddress {
+        seq: u64,
+        entries: AddressEntries<'a>,
+    },
+    PunchGrant {
+        grant: u64,
+        cids: [&'a [u8]; 2],
+    },
+    MaxPunchGrants(u64),
+    PunchRequest(PunchRequest<'a>),
+    PunchDone {
+        grant: u64,
+        status: PunchStatus,
+    },
 }
 
 impl Frame<'_> {
@@ -220,6 +300,19 @@ impl Frame<'_> {
                 | Frame::Ack(_)
                 | Frame::Crypto { .. }
                 | Frame::ConnectionClose { app: false, .. }
+        )
+    }
+    /// Frames that do not make a packet "non-probing" (RFC 9000 §9.1).
+    pub fn is_probing(&self) -> bool {
+        matches!(
+            self,
+            Frame::Padding
+                | Frame::PathChallenge(_)
+                | Frame::PathResponse(_)
+                | Frame::NewConnectionId { .. }
+                | Frame::PathNewConnectionId { .. }
+                | Frame::ObservedAddress { .. }
+                | Frame::PunchRequest(_)
         )
     }
     /// Whether receipt requires an acknowledgement.
@@ -302,6 +395,68 @@ fn parse_new_cid<'a>(
     let mut reset_token = [0; RESET_TOKEN_LEN];
     reset_token.copy_from_slice(r.bytes(RESET_TOKEN_LEN).map_err(trunc)?);
     Ok((seq, retire_prior_to, cid, reset_token))
+}
+
+fn parse_address(r: &mut Reader, v6: bool) -> Result<SocketAddr, TransportError> {
+    let ip: IpAddr = if v6 {
+        let mut ip = [0; 16];
+        ip.copy_from_slice(r.bytes(16).map_err(trunc)?);
+        ip.into()
+    } else {
+        let mut ip = [0; 4];
+        ip.copy_from_slice(r.bytes(4).map_err(trunc)?);
+        ip.into()
+    };
+    Ok(SocketAddr::new(ip, r.u16().map_err(trunc)?))
+}
+
+/// An entry of an ALTERNATIVE_ADDRESS frame.
+fn parse_entry(r: &mut Reader) -> Result<Option<(u64, SocketAddr)>, TransportError> {
+    let t = r.varint().map_err(trunc)?;
+    if t == CURRENT_PATH {
+        return Ok(None);
+    }
+    if t != IPV4 && t != IPV6 {
+        return Err(TransportError::frame("unknown address type"));
+    }
+    let priority = r.varint().map_err(trunc)?;
+    Ok(Some((priority, parse_address(r, t == IPV6)?)))
+}
+
+fn parse_entries<'a>(r: &mut Reader<'a>) -> Result<AddressEntries<'a>, TransportError> {
+    let count = r.varint().map_err(trunc)?;
+    let start = r.position();
+    let raw = r.clone().rest();
+    let mut current = false;
+    // The highest priority hint so far on this side of the current path.
+    let mut last = 0;
+    // Bounded: every entry takes up at least a byte.
+    for _ in 0..count {
+        match parse_entry(r)? {
+            None if current => return Err(TransportError::frame("second current path entry")),
+            None => (current, last) = (true, 0),
+            Some((priority, _)) if priority < last => {
+                return Err(TransportError::frame("address entries out of order"));
+            }
+            Some((priority, _)) => last = priority,
+        }
+    }
+    if !current {
+        return Err(TransportError::frame("no current path entry"));
+    }
+    Ok(AddressEntries {
+        count,
+        raw: &raw[..r.position() - start],
+    })
+}
+
+/// Length-prefixed connection ID of a NAT traversal frame.
+fn parse_punch_cid<'a>(r: &mut Reader<'a>) -> Result<&'a [u8], TransportError> {
+    let cid = r.vec8().map_err(trunc)?;
+    if cid.is_empty() || cid.len() > MAX_CID_LEN {
+        return Err(TransportError::frame("bad punching connection id length"));
+    }
+    Ok(cid)
 }
 
 fn parse_body<'a>(t: u64, r: &mut Reader<'a>) -> Result<Frame<'a>, TransportError> {
@@ -487,6 +642,41 @@ fn parse_body<'a>(t: u64, r: &mut Reader<'a>) -> Result<Frame<'a>, TransportErro
             // `parse` fills in the encoded frame length.
             Frame::Datagram { data, frame_len: 0 }
         }
+        OBSERVED_ADDRESS_V4 | OBSERVED_ADDRESS_V6 => Frame::ObservedAddress {
+            seq: r.varint().map_err(trunc)?,
+            address: parse_address(r, t == OBSERVED_ADDRESS_V6)?,
+        },
+        ALTERNATIVE_ADDRESS => Frame::AlternativeAddress {
+            seq: r.varint().map_err(trunc)?,
+            entries: parse_entries(r)?,
+        },
+        PUNCH_GRANT => Frame::PunchGrant {
+            grant: r.varint().map_err(trunc)?,
+            cids: [parse_punch_cid(r)?, parse_punch_cid(r)?],
+        },
+        MAX_PUNCH_GRANTS => Frame::MaxPunchGrants(r.varint().map_err(trunc)?),
+        PUNCH_REQUEST => {
+            let grant = r.varint().map_err(trunc)?;
+            let cid = parse_punch_cid(r)?;
+            // One byte here, unlike in ALTERNATIVE_ADDRESS.
+            let v6 = match r.u8().map_err(trunc)?.into() {
+                IPV4 => false,
+                IPV6 => true,
+                _ => return Err(TransportError::frame("unknown address type")),
+            };
+            Frame::PunchRequest(PunchRequest {
+                grant,
+                cid,
+                client: parse_address(r, v6)?,
+                seq: r.varint().map_err(trunc)?,
+                index: r.varint().map_err(trunc)?,
+            })
+        }
+        PUNCH_DONE => Frame::PunchDone {
+            grant: r.varint().map_err(trunc)?,
+            status: PunchStatus::from_wire(r.varint().map_err(trunc)?)
+                .ok_or(TransportError::frame("unknown PUNCH_DONE status"))?,
+        },
         _ => return Err(TransportError::frame("unknown frame type")),
     };
     Ok(f)
@@ -578,6 +768,76 @@ where
         prev_lo = r.start;
     }
     Ok(largest)
+}
+
+fn write_address(w: &mut Writer, address: SocketAddr) -> Result<(), BufferFull> {
+    match address.ip() {
+        IpAddr::V4(ip) => w.bytes(&ip.octets())?,
+        IpAddr::V6(ip) => w.bytes(&ip.octets())?,
+    }
+    w.u16(address.port())
+}
+
+fn address_type(address: SocketAddr) -> u64 {
+    if address.is_ipv4() { IPV4 } else { IPV6 }
+}
+
+pub fn write_observed_address(
+    w: &mut Writer,
+    seq: u64,
+    address: SocketAddr,
+) -> Result<(), BufferFull> {
+    w.varint(if address.is_ipv4() {
+        ty::OBSERVED_ADDRESS_V4
+    } else {
+        ty::OBSERVED_ADDRESS_V6
+    })?;
+    w.varint(seq)?;
+    write_address(w, address)
+}
+
+/// Write an ALTERNATIVE_ADDRESS frame. `entries` are priority hints and
+/// addresses in order, with `None` for the current path.
+pub fn write_alternative_address(
+    w: &mut Writer,
+    seq: u64,
+    entries: impl Iterator<Item = Option<(u64, SocketAddr)>> + Clone,
+) -> Result<(), BufferFull> {
+    w.varint(ty::ALTERNATIVE_ADDRESS)?;
+    w.varint(seq)?;
+    w.varint(entries.clone().count() as u64)?;
+    for entry in entries {
+        match entry {
+            None => w.varint(CURRENT_PATH)?,
+            Some((priority, address)) => {
+                w.varint(address_type(address))?;
+                w.varint(priority)?;
+                write_address(w, address)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn write_punch_grant(w: &mut Writer, grant: u64, cids: [&[u8]; 2]) -> Result<(), BufferFull> {
+    w.varint(ty::PUNCH_GRANT)?;
+    w.varint(grant)?;
+    for cid in cids {
+        w.u8(cid.len() as u8)?;
+        w.bytes(cid)?;
+    }
+    Ok(())
+}
+
+pub fn write_punch_request(w: &mut Writer, r: &PunchRequest) -> Result<(), BufferFull> {
+    w.varint(ty::PUNCH_REQUEST)?;
+    w.varint(r.grant)?;
+    w.u8(r.cid.len() as u8)?;
+    w.bytes(r.cid)?;
+    w.u8(address_type(r.client) as u8)?;
+    write_address(w, r.client)?;
+    w.varint(r.seq)?;
+    w.varint(r.index)
 }
 
 /// Overhead of a CRYPTO frame header for given offset/len.
@@ -777,6 +1037,115 @@ mod tests {
             encode(&[0x3e78, 1, 0, 0], &[0; 17]),
         ] {
             assert!(parse(&mut Reader::new(&bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn address_frames() {
+        let v4: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:4433".parse().unwrap();
+        let encode = |f: &dyn Fn(&mut Writer) -> Result<(), BufferFull>| {
+            let mut buf = [0u8; 128];
+            let mut w = Writer::new(&mut buf);
+            f(&mut w).unwrap();
+            w.written().to_vec()
+        };
+        // Octets from the draft's figures.
+        assert_eq!(
+            encode(&|w| write_observed_address(w, 5, v4)),
+            [0x80, 0x9f, 0x81, 0xa6, 5, 192, 0, 2, 1, 1, 0xbb]
+        );
+        assert_eq!(
+            encode(&|w| write_punch_grant(w, 1, [&[7], &[8, 9]])),
+            [0x80, 0x3d, 0x7e, 0x96, 1, 1, 7, 2, 8, 9]
+        );
+        let request = |client| PunchRequest {
+            grant: 1,
+            cid: &[7, 8],
+            client,
+            seq: 3,
+            index: 4,
+        };
+        assert_eq!(
+            encode(&|w| write_punch_request(w, &request(v4))),
+            [
+                0x80, 0x3d, 0x7e, 0x92, 1, 2, 7, 8, 1, 192, 0, 2, 1, 1, 0xbb, 3, 4
+            ]
+        );
+        let entries = [Some((1, v4)), Some((1, v6)), None, Some((0, v4))];
+        let done = |status: u64| {
+            encode(&|w| {
+                w.varint(ty::PUNCH_DONE)?;
+                w.varint(1)?;
+                w.varint(status)
+            })
+        };
+        let alternative = encode(&|w| write_alternative_address(w, 9, entries.into_iter()));
+        assert_eq!(alternative[..7], [0x9d, 0x58, 0x45, 0xe2, 9, 4, 1]);
+
+        for (bytes, probing) in [
+            (encode(&|w| write_observed_address(w, 5, v4)), true),
+            (encode(&|w| write_observed_address(w, 5, v6)), true),
+            (encode(&|w| write_punch_request(w, &request(v4))), true),
+            (encode(&|w| write_punch_request(w, &request(v6))), true),
+            (encode(&|w| write_punch_grant(w, 1, [&[7], &[8, 9]])), false),
+            (alternative, false),
+            (done(3), false),
+        ] {
+            let mut r = Reader::new(&bytes);
+            let (f, _) = parse(&mut r).unwrap();
+            assert!(r.is_empty(), "{f:?}");
+            assert!(f.ack_eliciting() && !f.allowed_in_handshake());
+            assert_eq!(f.is_probing(), probing, "{f:?}");
+            match f {
+                Frame::ObservedAddress { seq: 5, address } => {
+                    assert!(address == v4 || address == v6)
+                }
+                Frame::PunchRequest(p) => {
+                    assert_eq!((p.grant, p.cid, p.seq, p.index), (1, &[7, 8][..], 3, 4));
+                    assert!(p.client == v4 || p.client == v6);
+                }
+                Frame::PunchGrant {
+                    grant: 1,
+                    cids: [[7], [8, 9]],
+                } => {}
+                Frame::AlternativeAddress { seq: 9, entries: e } => {
+                    assert_eq!(e.iter().collect::<Vec<_>>(), entries)
+                }
+                Frame::PunchDone {
+                    grant: 1,
+                    status: PunchStatus::StaleAdvertisement,
+                } => {}
+                f => panic!("{f:?}"),
+            }
+            for cut in 0..bytes.len() {
+                let e = parse(&mut Reader::new(&bytes[..cut])).unwrap_err();
+                assert_eq!(e.code, code::FRAME_ENCODING_ERROR);
+            }
+        }
+
+        let entries = |list: &[Option<(u64, SocketAddr)>]| {
+            encode(&|w| write_alternative_address(w, 9, list.iter().copied()))
+        };
+        let mut unknown_type = entries(&[None]);
+        *unknown_type.last_mut().unwrap() = 3;
+        let mut bad_family = encode(&|w| write_punch_request(w, &request(v4)));
+        bad_family[8] = 0;
+        let long = [1; MAX_CID_LEN + 1];
+        for bad in [
+            entries(&[]),
+            entries(&[Some((0, v4))]),
+            entries(&[None, None]),
+            entries(&[Some((2, v4)), Some((1, v4)), None]),
+            entries(&[None, Some((2, v4)), Some((1, v4))]),
+            unknown_type,
+            bad_family,
+            encode(&|w| write_punch_grant(w, 1, [&[], &[8]])),
+            encode(&|w| write_punch_grant(w, 1, [&[7], &long])),
+            done(4),
+        ] {
+            let e = parse(&mut Reader::new(&bad)).unwrap_err();
+            assert_eq!(e.code, code::FRAME_ENCODING_ERROR, "{bad:x?}");
         }
     }
 

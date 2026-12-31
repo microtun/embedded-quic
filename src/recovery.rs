@@ -463,6 +463,9 @@ pub mod ctrl {
     pub const RETIRE_CID: u16 = 1 << 4;
     pub const NEW_CID: u16 = 1 << 5;
     pub const MAX_PATH_ID: u16 = 1 << 6;
+    pub const OBSERVED_ADDRESS: u16 = 1 << 7;
+    pub const ALTERNATIVE_ADDRESS: u16 = 1 << 8;
+    pub const MAX_PUNCH_GRANTS: u16 = 1 << 9;
 }
 
 /// Local tracking capacity: retransmittable byte ranges recorded per packet.
@@ -503,6 +506,13 @@ pub(crate) struct SentPacket {
     /// Path slots that `retire_seq` and `new_cid_seq` belong to.
     pub retire_slot: u8,
     pub new_cid_slot: u8,
+    /// Row of `Observer` that the OBSERVED_ADDRESS is from.
+    pub observed_row: u8,
+    /// Bitmasks over NAT traversal attempts: those whose PUNCH_GRANT (from a
+    /// server) or PUNCH_REQUEST (from a client), and whose PUNCH_DONE the
+    /// packet carries.
+    pub punch: u16,
+    pub punch_done: u16,
     pub retire_seq: u64,
     pub new_cid_seq: u64,
     /// Bitmasks over stream slots.
@@ -528,6 +538,9 @@ impl SentPacket {
         status: 0,
         retire_slot: 0,
         new_cid_slot: 0,
+        observed_row: 0,
+        punch: 0,
+        punch_done: 0,
         retire_seq: 0,
         new_cid_seq: 0,
         max_stream_data: 0,

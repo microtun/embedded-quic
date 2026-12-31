@@ -1084,10 +1084,22 @@ fn largest_local_transport_parameters_fit_their_buffer() {
         &[Version::V1, Version::V2],
     ));
     p.max_datagram_frame_size = u16::MAX as u64 + 1;
-    let mut buf = [0u8; 256];
-    let mut w = Writer::new(&mut buf);
-    p.encode(&mut w).unwrap();
-    assert!(w.len() <= LOCAL_TP_CAPACITY, "{} bytes", w.len());
+    p.initial_max_path_id = Some(7);
+    p.address_discovery = crate::AddressDiscovery::Both;
+    let check = |p: &TransportParams| {
+        let mut buf = [0u8; 256];
+        let mut w = Writer::new(&mut buf);
+        p.encode(&mut w).unwrap();
+        assert!(w.len() <= LOCAL_TP_CAPACITY, "{} bytes", w.len());
+    };
+    p.nat_traversal = Some(NatTraversal::Server);
+    check(&p);
+    // A client has other parameters than a server.
+    p.original_dcid = None;
+    p.retry_scid = None;
+    p.alternative_address = true;
+    p.nat_traversal = Some(NatTraversal::Client(16));
+    check(&p);
 }
 
 /// A deterministic test RNG; distinct seeds give distinct connection IDs.
@@ -1982,5 +1994,358 @@ mod multipath {
         let two = size_of::<Connection<'static, 4, 2048, 48, 0, 2>>();
         assert_eq!(two - one, one - none, "only the per-path state grows");
         assert!(one - none < 2048, "{} bytes per path", one - none);
+    }
+}
+
+/// Protocol rules of draft-seemann-quic-nat-traversal-04 that well-behaved
+/// endpoints never put to the test. See `tests/nat_traversal.rs` for the rest.
+mod nat {
+    use super::*;
+    extern crate std;
+    use frame::ty;
+    use std::vec::Vec;
+
+    /// `M` is 1 to cover the separate packet number space as well.
+    type Conn = Connection<'static, 1, 64, 48, 0, 1, 2>;
+    const NOW: Instant = Instant(1000);
+    const PATH: PathId = PathId(7);
+
+    /// An established connection. Both roles use the same keys in opposite
+    /// directions, so that `exchange` works.
+    fn conn(is_client: bool, multipath: bool) -> Conn {
+        let mut c: Conn = Connection::new();
+        c.allocate_buffers().unwrap();
+        c.nat.reset();
+        c.cfg = Some(&CFG);
+        c.state = State::Established;
+        c.is_client = is_client;
+        c.handshake.address_validated = true;
+        c.handshake.peer_validated_us = true;
+        c.handshake.confirmed = true;
+        let (own, peer) = (1 + is_client as u8, 2 - is_client as u8);
+        c.handshake.peer_initial_scid = ConnectionId::new(&[peer; 8]).unwrap();
+        c.dcid = c.handshake.peer_initial_scid;
+        c.scid = ConnectionId::new(&[own; 8]).unwrap();
+        c.init_path_secret(&[own; 32]);
+        let suite = crypto::CIPHER_SUITES[0];
+        let secret = |b: u8| {
+            TrafficSecret::from_slice(suite, &[b; crypto::MAX_HASH_LEN][..suite.hash_len()])
+        };
+        c.app = Some(AppKeys::new(Version::V1, secret(peer), secret(own)));
+        c.tls.set_complete_for_test(false);
+        c.recovery.cc = Congestion::new(CFG.congestion_control);
+        c.recovery.rtt = Rtt::new(1000);
+        c.enable_multipath(multipath.then_some(1)).unwrap();
+        let mut p = TransportParams::DEFAULT;
+        p.alternative_address = is_client;
+        p.nat_traversal = Some(if is_client {
+            NatTraversal::Server
+        } else {
+            p.alternative_address = true;
+            NatTraversal::Client(2)
+        });
+        c.enable_nat_traversal(&p);
+        c
+    }
+
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    /// Deliver everything on the existing path; returns probes, not delivered.
+    fn exchange(a: &mut Conn, b: &mut Conn) -> Vec<Vec<u8>> {
+        let mut probes = Vec::new();
+        let mut buf = [0; 1500];
+        for i in 0..20 {
+            let (from, to) = if i % 2 == 0 {
+                (&mut *a, &mut *b)
+            } else {
+                (&mut *b, &mut *a)
+            };
+            // Time stands still, so pacing would never let up.
+            from.recovery.pacing_at = None;
+            from.recovery.pacing_credit = u8::MAX;
+            while let Some((path, n)) = from.poll_transmit(NOW, &mut buf) {
+                if path == PATH {
+                    probes.push(buf[..n].to_vec());
+                } else {
+                    to.handle_datagram(NOW, path, &mut buf[..n]);
+                }
+            }
+        }
+        assert_eq!(a.close_reason(), None);
+        assert_eq!(b.close_reason(), None);
+        probes
+    }
+
+    /// A client and server where the client has requested attempt 0.
+    fn requested(multipath: bool) -> (Conn, Conn, Vec<Vec<u8>>) {
+        let (mut client, mut server) = (conn(true, multipath), conn(false, multipath));
+        server
+            .advertise_addresses(
+                &[AlternativeAddress {
+                    address: addr("198.51.100.1:2"),
+                    priority: 0,
+                    base: 5,
+                }],
+                &[],
+            )
+            .unwrap();
+        exchange(&mut client, &mut server);
+        assert_eq!(client.available_punches(), 2);
+        let to = client.server_addresses().next().unwrap();
+        client.punch(NOW, PATH, addr("192.0.2.1:1"), &to).unwrap();
+        let probes = exchange(&mut client, &mut server);
+        assert_eq!(probes.len(), 1);
+        assert!(server.nat.has_request_for_test(0));
+        (client, server, probes)
+    }
+
+    fn encode(varints: &[u64], tail: &[u8]) -> Vec<u8> {
+        let mut buf = [0; 80];
+        let mut w = Writer::new(&mut buf);
+        for &v in varints {
+            w.varint(v).unwrap();
+        }
+        w.bytes(tail).unwrap();
+        w.written().to_vec()
+    }
+
+    fn frame(c: &mut Conn, payload: &[u8]) -> Result<(), u64> {
+        match c.process_frames(NOW, Application, payload) {
+            Ok(_) => Ok(()),
+            Err(PacketError::Fatal(e)) => Err(e.code),
+            Err(PacketError::Drop(d)) => panic!("{d:?}"),
+        }
+    }
+
+    fn request(grant: u64, cid: u8, port: u8, seq: u64, index: u64) -> Vec<u8> {
+        let mut f = encode(
+            &[ty::PUNCH_REQUEST, grant],
+            &[1, cid, 1, 192, 0, 2, 1, 0, port],
+        );
+        f.extend(encode(&[seq, index], &[]));
+        f
+    }
+
+    const VIOLATION: Result<(), u64> = Err(code::PROTOCOL_VIOLATION);
+    const ENCODING: Result<(), u64> = Err(code::FRAME_ENCODING_ERROR);
+
+    #[test]
+    fn frames_only_from_their_role_and_if_negotiated() {
+        let alternative = encode(&[ty::ALTERNATIVE_ADDRESS, 1, 1, 0], &[]);
+        let grant = encode(&[ty::PUNCH_GRANT, 0], &[1, 8, 1, 9]);
+        let max = encode(&[ty::MAX_PUNCH_GRANTS, 9], &[]);
+        for f in [&alternative, &grant] {
+            assert_eq!(frame(&mut conn(true, false), f), Ok(()));
+            assert_eq!(frame(&mut conn(false, false), f), VIOLATION);
+        }
+        for f in [&max, &request(0, 9, 1, 1, 0)] {
+            assert_eq!(frame(&mut conn(true, false), f), VIOLATION);
+        }
+        assert_eq!(frame(&mut conn(false, false), &max), Ok(()));
+        for f in [alternative, grant, max, request(0, 9, 1, 1, 0)] {
+            assert_eq!(frame_unnegotiated(&f), ENCODING);
+        }
+        // Not requested by the default configuration.
+        let observed = encode(&[ty::OBSERVED_ADDRESS_V4, 1], &[192, 0, 2, 1, 0, 1]);
+        assert_eq!(frame(&mut conn(true, false), &observed), VIOLATION);
+    }
+
+    fn frame_unnegotiated(f: &[u8]) -> Result<(), u64> {
+        let mut c = established();
+        match c.process_frames(NOW, Application, f) {
+            Err(PacketError::Fatal(e)) => Err(e.code),
+            _ => Ok(()),
+        }
+    }
+
+    #[test]
+    fn grants_respect_the_limit_and_do_not_change() {
+        let grant = |id: u64, cid: u8| encode(&[ty::PUNCH_GRANT, id], &[1, cid, 1, cid + 1]);
+        let mut c = conn(true, false);
+        assert_eq!(frame(&mut c, &grant(1, 8)), Ok(()));
+        assert_eq!(frame(&mut c, &grant(1, 8)), Ok(()));
+        assert_eq!(c.available_punches(), 1);
+        assert_eq!(frame(&mut c, &grant(1, 7)), VIOLATION);
+        assert_eq!(frame(&mut c, &grant(2, 8)), VIOLATION);
+        // A lower limit than before means nothing.
+        let mut s = conn(false, false);
+        frame(&mut s, &encode(&[ty::MAX_PUNCH_GRANTS, 1], &[])).unwrap();
+        s.service_punches();
+        assert_eq!(
+            frame(&mut s, &request(1, 9, 1, 0, 0)),
+            VIOLATION,
+            "no advert"
+        );
+        assert_eq!(
+            frame(&mut s, &request(2, 9, 1, 0, 0)),
+            VIOLATION,
+            "no grant"
+        );
+    }
+
+    #[test]
+    fn request_must_be_consistent() {
+        for bad in [
+            request(0, 9, 1, 1, 0), // another connection ID
+            request(0, 9, 2, 1, 0), // another address
+            request(1, 9, 1, 2, 0), // an advertisement not yet sent
+            request(1, 9, 1, 1, 1), // the current path
+            request(1, 9, 1, 1, 2), // no such entry
+            request(1, 9, 1, 1, crate::codec::VARINT_MAX),
+        ] {
+            let (_, mut server, _) = requested(false);
+            assert_eq!(frame(&mut server, &bad), VIOLATION, "{bad:x?}");
+        }
+        let (_, mut server, _) = requested(false);
+        assert_eq!(frame(&mut server, &request(1, 9, 1, 1, 0)), Ok(()));
+        assert_eq!(frame(&mut server, &request(1, 9, 1, 1, 0)), Ok(()));
+    }
+
+    #[test]
+    fn done_must_be_justified_and_final() {
+        let done = |id: u64, status: u64| encode(&[ty::PUNCH_DONE, id, status], &[]);
+        let (mut client, mut server, _) = requested(false);
+        assert_eq!(frame(&mut client, &done(0, 1)), Ok(()));
+        assert_eq!(frame(&mut client, &done(0, 1)), Ok(()));
+        assert_eq!(frame(&mut client, &done(0, 0)), VIOLATION);
+        assert_eq!(frame(&mut client, &done(1, 1)), VIOLATION, "not requested");
+        assert_eq!(frame(&mut client, &done(2, 1)), VIOLATION, "not granted");
+        assert_eq!(frame(&mut server, &done(0, 2)), ENCODING);
+        assert_eq!(frame(&mut server, &done(0, 3)), ENCODING);
+        assert_eq!(frame(&mut server, &done(2, 1)), VIOLATION);
+        // It can overtake the request, which is then handled as usual.
+        assert_eq!(frame(&mut server, &done(1, 1)), Ok(()));
+        while server.poll_event().is_some() {}
+        assert_eq!(frame(&mut server, &request(1, 9, 1, 1, 0)), Ok(()));
+        assert!(matches!(
+            server.poll_event(),
+            Some(Event::PunchRequested { id: 1, base: 5, .. })
+        ));
+    }
+
+    /// Send `payload` from `c` to the first connection ID of attempt `to`.
+    fn craft(c: &mut Conn, to: &Conn, attempt: u64, payload: &[u8]) -> Vec<u8> {
+        let dcid = to.punch_cids_for_test(attempt)[0];
+        let mut out = [0; MAX_DATAGRAM];
+        let n = c
+            .in_punch_space(|c| c.seal_probe(&mut out, &dcid, 100, |w| w.bytes(payload)))
+            .unwrap();
+        out[..n].to_vec()
+    }
+
+    #[test]
+    fn probe_packets_carry_only_probing_frames_of_their_attempt() {
+        for multipath in [false, true] {
+            let run = |payload: &[u8]| {
+                let (mut client, mut server, _) = requested(multipath);
+                let mut probe = craft(&mut client, &server, 0, payload);
+                server.handle_datagram(NOW, PATH, &mut probe);
+                match server.close_reason() {
+                    None => Ok(()),
+                    Some(CloseReason::LocalError(e)) => Err(e.code),
+                    r => panic!("{r:?}"),
+                }
+            };
+            assert_eq!(run(&[0]), Ok(()));
+            assert_eq!(run(&[ty::PING as u8]), VIOLATION);
+            assert_eq!(run(&encode(&[ty::PUNCH_DONE, 0, 1], &[])), VIOLATION);
+            assert_eq!(run(&request(1, 9, 1, 1, 0)), VIOLATION, "wrong cid");
+            assert_eq!(run(&request(0, 9, 2, 1, 0)), VIOLATION, "other address");
+        }
+    }
+
+    /// The copy of the request in a probe can come first. It is enough to
+    /// answer the probe, but not to start one's own.
+    #[test]
+    fn probe_overtakes_request() {
+        for multipath in [false, true] {
+            let (mut client, mut server, mut probes) = requested(multipath);
+            let mut fresh = conn(false, multipath);
+            exchange(&mut fresh, &mut conn(true, multipath));
+            fresh.handle_datagram(NOW, PATH, &mut probes[0].clone());
+            assert_eq!(fresh.close_reason(), None);
+            assert!(fresh.poll_event().is_none());
+            let mut buf = [0; 1500];
+            let (path, n) = fresh.poll_transmit(NOW, &mut buf).unwrap();
+            assert_eq!((path, n), (PATH, MAX_DATAGRAM));
+
+            // A replayed probe is not answered again.
+            let answers = |s: &mut Conn, probe: &mut [u8]| {
+                s.handle_datagram(NOW, PATH, probe);
+                let mut buf = [0; 1500];
+                let mut n = 0;
+                while let Some((path, _)) = s.poll_transmit(NOW, &mut buf) {
+                    n += (path == PATH) as usize;
+                }
+                n
+            };
+            assert_eq!(answers(&mut server, &mut probes[0].clone()), 1);
+            assert_eq!(answers(&mut server, &mut probes[0]), 0);
+            assert_eq!(server.stats().dropped.duplicate, 1);
+
+            // Answers to short challenges are short too.
+            let mut challenge = craft(&mut client, &server, 0, &[ty::PATH_CHALLENGE as u8; 9]);
+            let len = challenge.len();
+            server.handle_datagram(NOW, PATH, &mut challenge);
+            let (path, n) = server.poll_transmit(NOW, &mut buf).unwrap();
+            assert_eq!((path, n), (PATH, 3 * len));
+
+            // A third path would link the two connection IDs of the client.
+            let mut elsewhere = craft(&mut client, &server, 0, &[ty::PATH_CHALLENGE as u8; 9]);
+            server.handle_datagram(NOW, PathId(8), &mut elsewhere);
+            while let Some((path, _)) = server.poll_transmit(NOW, &mut buf) {
+                assert_ne!(path, PathId(8));
+            }
+        }
+    }
+
+    #[test]
+    fn idle_connection_has_no_attempts() {
+        let mut c = Conn::new();
+        let to = ServerAddress {
+            address: addr("198.51.100.1:2"),
+            priority: 0,
+            preferred: true,
+            seq: 1,
+            index: 0,
+        };
+        let from = addr("192.0.2.1:1");
+        assert_eq!(c.punch(NOW, PATH, from, &to), Err(Error::InvalidState));
+        assert_eq!(c.accept_punch(NOW, 0, PATH), Err(Error::InvalidState));
+        assert_eq!(c.reject_punch(0), Err(Error::InvalidState));
+        assert_eq!(c.advertise_addresses(&[], &[]), Err(Error::InvalidState));
+        assert_eq!(c.available_punches(), 0);
+        assert_eq!(c.server_addresses().count(), 0);
+    }
+
+    #[test]
+    fn reserved_space_is_acknowledged_separately() {
+        let (mut client, mut server, mut probes) = requested(true);
+        assert_eq!(client.spaces[Application.index()].next_pn, {
+            client.stats.packets_sent - 1
+        });
+        server.handle_datagram(NOW, PATH, &mut probes[0]);
+        exchange(&mut client, &mut server);
+        assert_eq!(client.nat.space_for_test(), (1, Some(0)));
+        // Only up to what was sent, and only if NAT traversal is in use.
+        let ack = |largest| encode(&[ty::PATH_ACK, u32::MAX.into(), largest, 0, 0, 0], &[]);
+        assert_eq!(frame(&mut client, &ack(0)), Ok(()));
+        assert_eq!(frame(&mut client, &ack(1)), VIOLATION);
+        client.nat.reset();
+        assert_eq!(frame(&mut client, &ack(0)), VIOLATION);
+    }
+
+    #[test]
+    fn unused_nat_traversal_costs_little() {
+        use core::mem::size_of;
+        let none = size_of::<Connection<'static, 4, 2048, 48, 0, 0, 0>>();
+        let one = size_of::<Connection<'static, 4, 2048, 48, 0, 0, 1>>();
+        let two = size_of::<Connection<'static, 4, 2048, 48, 0, 0, 2>>();
+        // Some ciphers' keys are aligned to 16 bytes, hence the slack.
+        assert!((two - one).abs_diff(one - none) <= 16, "only per attempt");
+        assert!(one - none < 512, "{} bytes per attempt", one - none);
+        assert!(size_of::<crate::connection::nat::Nat<0>>() < 128);
     }
 }

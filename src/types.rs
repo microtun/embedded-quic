@@ -1,6 +1,7 @@
 //! Shared small types: connection IDs, time, errors.
 
 use core::fmt;
+use core::net::SocketAddr;
 
 /// Maximum QUIC v1 connection ID length (RFC 9000 §5.1).
 pub const MAX_CID_LEN: usize = 20;
@@ -125,6 +126,73 @@ pub enum PathStatus {
     Available,
     /// Use the path only if no available one works.
     Backup,
+}
+
+/// `address` as it goes on the wire: an IPv4-mapped IPv6 address, which is how
+/// dual-stack sockets report IPv4 peers, becomes IPv4. Flow label and scope ID
+/// mean nothing to the peer and are dropped.
+pub(crate) fn canonical(address: SocketAddr) -> SocketAddr {
+    SocketAddr::new(address.ip().to_canonical(), address.port())
+}
+
+/// An address that a server offers its client besides the one in use. See
+/// [`Connection::advertise_addresses`](crate::Connection::advertise_addresses).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct AlternativeAddress {
+    pub address: SocketAddr,
+    /// Lower is better, among the preferred or among the backup addresses.
+    pub priority: u32,
+    /// Your own name for the socket behind the address, returned in
+    /// [`Event::PunchRequested`](crate::Event::PunchRequested). Not sent.
+    pub base: u32,
+}
+
+/// An address that the server advertised. See
+/// [`Connection::server_addresses`](crate::Connection::server_addresses).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ServerAddress {
+    pub address: SocketAddr,
+    /// Lower is better, among addresses with the same `preferred`.
+    pub priority: u64,
+    /// The server prefers this address to the path in use.
+    pub preferred: bool,
+    /// The advertisement that listed it, and its index there.
+    pub(crate) seq: u64,
+    pub(crate) index: u32,
+}
+
+/// How one endpoint's side of a NAT traversal attempt ended
+/// (draft-seemann-quic-nat-traversal-04).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum PunchStatus {
+    /// It validated the direct path.
+    Succeeded,
+    /// Path validation timed out.
+    Failed,
+    /// The server declined. Do not try this pair of addresses again.
+    Rejected,
+    /// The server had meanwhile advertised other addresses. Try again with
+    /// one of those.
+    StaleAdvertisement,
+}
+
+impl PunchStatus {
+    pub(crate) const fn wire(self) -> u64 {
+        self as u64
+    }
+
+    pub(crate) const fn from_wire(v: u64) -> Option<Self> {
+        Some(match v {
+            0 => Self::Succeeded,
+            1 => Self::Failed,
+            2 => Self::Rejected,
+            3 => Self::StaleAdvertisement,
+            _ => return None,
+        })
+    }
 }
 
 /// QUIC transport error codes (RFC 9000 §20.1).
